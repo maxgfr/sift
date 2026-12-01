@@ -60,6 +60,10 @@ pub struct Candidate {
     /// it with LM Studio, which cannot — a confidently wrong answer of exactly the kind
     /// routing exists to prevent.
     pub format: Format,
+    /// The architecture as `config.json` names it (`model_type`), for a safetensors
+    /// candidate whose repo has one. Engines that run only some architectures are
+    /// recommended on it, as `route` recommends them.
+    pub model_type: Option<String>,
 }
 
 impl Candidate {
@@ -194,6 +198,7 @@ pub struct Swept {
     size: u64,
     shape: model::ModelShape,
     format: Format,
+    model_type: Option<String>,
 }
 
 /// One model to read: a single file, or every part of a split set.
@@ -328,6 +333,13 @@ pub fn read(listed: Listed) -> Result<Vec<Swept>> {
             Ok(shape) => out.push(Swept {
                 size: unit.size.unwrap_or_else(|| shape.total_tensor_bytes()),
                 format: engine::format_of(&unit.path, config.as_ref()),
+                // GGUF carries its own architecture, and no engine limited to some
+                // architectures reads it; only safetensors is matched on `config.json`.
+                model_type: config
+                    .as_ref()
+                    .filter(|_| unit.path.ends_with(".safetensors"))
+                    .and_then(engine::model_type_of)
+                    .map(str::to_owned),
                 label: unit.label,
                 path: unit.path,
                 download_arg: unit.download_arg,
@@ -356,6 +368,7 @@ pub fn score(
                 s.size,
                 &s.shape,
                 s.format,
+                s.model_type,
                 mem_bytes_per_sec,
                 usable_ram,
                 context_tokens,
@@ -639,6 +652,7 @@ fn build(
     size: u64,
     shape: &model::ModelShape,
     format: Format,
+    model_type: Option<String>,
     mem_bytes_per_sec: f64,
     usable_ram: u64,
     context_tokens: u64,
@@ -686,7 +700,39 @@ fn build(
         kv_known: kv_shape.is_some(),
         train_context: kv_shape.and_then(|kv| kv.train_context),
         format,
+        model_type,
     }
+}
+
+/// The engine to run a candidate with, on this machine.
+///
+/// Routed on the footprint, so an engine is not recommended for a model that only fits
+/// with an empty context; on the candidate's own format, so a safetensors repo is not sent
+/// to an engine that only reads GGUF; and on its architecture, so `fit` and `route` agree
+/// about engines that run only some of them.
+fn route_candidate(
+    c: &Candidate,
+    usable_ram: u64,
+    installed: &[Installed],
+) -> engine::Recommendation {
+    route_candidate_on(engine::Host::current(), c, usable_ram, installed)
+}
+
+/// [`route_candidate`] for an explicit host.
+fn route_candidate_on(
+    host: engine::Host,
+    c: &Candidate,
+    usable_ram: u64,
+    installed: &[Installed],
+) -> engine::Recommendation {
+    engine::route_model_on(
+        host,
+        c.footprint_bytes(),
+        c.format,
+        c.model_type.as_deref(),
+        usable_ram,
+        installed,
+    )
 }
 
 /// The candidate `report` would recommend, if any.
@@ -781,7 +827,7 @@ pub fn report_json(
             "candidates": rows,
             "context_exceeds_training": beyond_training(cands, context_tokens).is_some(),
             "recommended": best.map(|c| {
-                let rec = engine::route(c.footprint_bytes(), c.format, usable_ram, installed);
+                let rec = route_candidate(c, usable_ram, installed);
                 serde_json::json!({
                     "quant": c.label,
                     "download_arg": c.download_arg,
@@ -901,7 +947,7 @@ pub fn report(
             // Route on the footprint, so an engine is not recommended for a model that
             // only fits with an empty context — and on the candidate's own format, so a
             // safetensors repo is not sent to an engine that only reads GGUF.
-            let rec = engine::route(c.footprint_bytes(), c.format, usable_ram, installed);
+            let rec = route_candidate(c, usable_ram, installed);
             println!("\n  recommended: {}", c.label);
             if let Some(e) = &rec.engine {
                 println!("    engine     {} — {}", e.name, rec.reason);
@@ -933,12 +979,7 @@ pub fn report(
                 sift_core::gib(usable_ram)
             );
             let smallest = cands.first().context("no candidates")?;
-            let rec = engine::route(
-                smallest.footprint_bytes(),
-                smallest.format,
-                usable_ram,
-                installed,
-            );
+            let rec = route_candidate(smallest, usable_ram, installed);
             if let Some(e) = &rec.engine {
                 println!(
                     "    the smallest option is {} at {:.2} GB.",
@@ -997,6 +1038,7 @@ mod tests {
             shard_count: 1,
             dropped_tensors: 0,
             format: Format::Gguf,
+            model_type: None,
         }
     }
 
@@ -1469,6 +1511,60 @@ mod format_tests {
             chosen.formats.contains(&Format::Safetensors),
             "recommended {} which cannot read safetensors",
             chosen.name
+        );
+    }
+
+    #[test]
+    fn a_safetensors_candidate_is_routed_on_its_architecture_as_route_does() {
+        // `sift route Qwen/Qwen3-0.6B` names webslm off a Mac, since webslm runs qwen3
+        // safetensors on any platform. `fit` routed without the architecture, so the same
+        // checkpoint got "no known engine runs this format" there, and webslm was never
+        // recommended by `fit` anywhere.
+        let installed: Vec<Installed> = engine::ENGINES
+            .iter()
+            .filter(|e| e.id == "webslm")
+            .map(|e| Installed {
+                engine: e.clone(),
+                found_at: "/test".into(),
+            })
+            .collect();
+        let size = 2 << 30;
+        let c = Candidate {
+            label: "model".into(),
+            path: "model.safetensors".into(),
+            download_arg: "model.safetensors".into(),
+            size_bytes: size,
+            traffic: TokenTraffic {
+                expert_bytes: 0,
+                trunk_bytes: size,
+            },
+            regime: Regime::Fits,
+            est_tok_s: 10.0,
+            is_moe: false,
+            top_k_assumed: false,
+            bits_per_weight: Some(16.0),
+            kv_bytes: 0,
+            kv_known: true,
+            train_context: None,
+            shard_count: 1,
+            dropped_tensors: 0,
+            format: Format::Safetensors,
+            model_type: Some("qwen3".into()),
+        };
+        let rec = route_candidate_on(engine::Host::Other, &c, 12 << 30, &installed);
+        assert_eq!(rec.engine.as_ref().map(|e| e.id), Some("webslm"));
+        assert!(rec.installed);
+
+        // An architecture webslm does not run is still not sent there.
+        let other = Candidate {
+            model_type: Some("gemma3".into()),
+            ..c
+        };
+        let rec = route_candidate_on(engine::Host::Other, &other, 12 << 30, &installed);
+        assert!(
+            rec.engine.is_none(),
+            "recommended {:?}",
+            rec.engine.map(|e| e.id)
         );
     }
 
