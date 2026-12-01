@@ -13,41 +13,71 @@ use std::process::{Child, Command, Output, Stdio};
 /// The user's HuggingFace token, from wherever the HuggingFace tools keep it.
 ///
 /// `HF_TOKEN`, then the older `HUGGING_FACE_HUB_TOKEN`, then the file `hf auth login`
-/// writes: `$HF_HOME/token`, `~/.cache/huggingface/token` by default.
+/// writes, found as `huggingface_hub` finds it: `$HF_TOKEN_PATH`, else `$HF_HOME/token`,
+/// where `HF_HOME` defaults to `$XDG_CACHE_HOME/huggingface` and then to
+/// `~/.cache/huggingface`.
 pub fn token() -> Option<String> {
-    token_from(
-        std::env::var_os("HF_TOKEN"),
-        std::env::var_os("HUGGING_FACE_HUB_TOKEN"),
-        std::env::var_os("HF_HOME"),
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
-    )
+    token_from(&TokenSources {
+        hf_token: std::env::var_os("HF_TOKEN"),
+        hub_token: std::env::var_os("HUGGING_FACE_HUB_TOKEN"),
+        token_path: std::env::var_os("HF_TOKEN_PATH"),
+        hf_home: std::env::var_os("HF_HOME"),
+        xdg_cache_home: std::env::var_os("XDG_CACHE_HOME"),
+        home: std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+    })
 }
 
-/// [`token`] from explicit inputs, so the lookup order is testable without the process
-/// environment.
-fn token_from(
+/// The environment [`token`] reads, gathered so the lookup order is testable without the
+/// process environment.
+#[derive(Debug, Default)]
+struct TokenSources {
     hf_token: Option<OsString>,
     hub_token: Option<OsString>,
+    token_path: Option<OsString>,
     hf_home: Option<OsString>,
+    xdg_cache_home: Option<OsString>,
     home: Option<OsString>,
-) -> Option<String> {
+}
+
+/// [`token`] from explicit inputs.
+fn token_from(env: &TokenSources) -> Option<String> {
     let clean = |s: String| {
         let t = s.trim().to_string();
         (!t.is_empty()).then_some(t)
     };
-    if let Some(t) = hf_token.and_then(|v| v.into_string().ok()).and_then(clean) {
+    let text = |v: &Option<OsString>| v.clone().and_then(|v| v.into_string().ok());
+    if let Some(t) = text(&env.hf_token).and_then(clean) {
         return Some(t);
     }
-    if let Some(t) = hub_token.and_then(|v| v.into_string().ok()).and_then(clean) {
+    if let Some(t) = text(&env.hub_token).and_then(clean) {
         return Some(t);
     }
-    let dir = match hf_home {
-        Some(h) => PathBuf::from(h),
-        None => PathBuf::from(home?).join(".cache/huggingface"),
+    // An empty variable is an unset one, as the XDG specification has it.
+    let set = |v: &Option<OsString>| v.clone().filter(|v| !v.is_empty());
+    // `huggingface_hub` expands a leading `~` in both of these.
+    let expand = |v: OsString| -> Option<PathBuf> {
+        let s = v.to_string_lossy();
+        match s.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                Some(PathBuf::from(env.home.clone()?).join(rest.trim_start_matches(['/', '\\'])))
+            }
+            _ => Some(PathBuf::from(v)),
+        }
     };
-    std::fs::read_to_string(dir.join("token"))
-        .ok()
-        .and_then(clean)
+    let file = match set(&env.token_path) {
+        Some(p) => expand(p)?,
+        None => {
+            let hf_home = match set(&env.hf_home) {
+                Some(h) => expand(h)?,
+                None => match set(&env.xdg_cache_home) {
+                    Some(c) => PathBuf::from(c).join("huggingface"),
+                    None => PathBuf::from(env.home.clone()?).join(".cache/huggingface"),
+                },
+            };
+            hf_home.join("token")
+        }
+    };
+    std::fs::read_to_string(file).ok().and_then(clean)
 }
 
 /// Whether `url` points at HuggingFace itself, the only host a token is sent to.
@@ -188,27 +218,31 @@ mod tests {
     fn the_token_is_looked_up_in_the_order_the_hf_tools_use() {
         let d = tempfile::tempdir().expect("temp dir");
         std::fs::write(d.path().join("token"), "hf_file\n").expect("write");
-        let home = || Some(OsString::from("/nonexistent"));
-        let hf_home = || Some(d.path().as_os_str().to_owned());
+        let env = |hf_token: Option<&str>, hub_token: Option<&str>| TokenSources {
+            hf_token: hf_token.map(Into::into),
+            hub_token: hub_token.map(Into::into),
+            hf_home: Some(d.path().as_os_str().to_owned()),
+            home: Some("/nonexistent".into()),
+            ..Default::default()
+        };
 
         assert_eq!(
-            token_from(
-                Some("hf_env".into()),
-                Some("hf_old".into()),
-                hf_home(),
-                home()
-            ),
+            token_from(&env(Some("hf_env"), Some("hf_old"))),
             Some("hf_env".into())
         );
         assert_eq!(
-            token_from(None, Some("hf_old".into()), hf_home(), home()),
+            token_from(&env(None, Some("hf_old"))),
             Some("hf_old".into())
         );
+        assert_eq!(token_from(&env(None, None)), Some("hf_file".into()));
         assert_eq!(
-            token_from(None, None, hf_home(), home()),
-            Some("hf_file".into())
+            token_from(&TokenSources {
+                hf_token: Some("  ".into()),
+                home: Some("/nonexistent".into()),
+                ..Default::default()
+            }),
+            None
         );
-        assert_eq!(token_from(Some("  ".into()), None, None, home()), None);
     }
 
     #[test]
@@ -218,8 +252,58 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("token"), "hf_default").expect("write");
         assert_eq!(
-            token_from(None, None, None, Some(d.path().as_os_str().to_owned())),
+            token_from(&TokenSources {
+                home: Some(d.path().as_os_str().to_owned()),
+                ..Default::default()
+            }),
             Some("hf_default".into())
+        );
+    }
+
+    #[test]
+    fn the_token_file_is_found_where_huggingface_hub_writes_it() {
+        // With `XDG_CACHE_HOME` set, `hf auth login` writes `$XDG_CACHE_HOME/huggingface/
+        // token`; with `HF_TOKEN_PATH` set, it writes there. Looking only under
+        // `~/.cache/huggingface` sent no token, and a gated repo answered 401 or 403 to a
+        // user who was logged in.
+        let d = tempfile::tempdir().expect("temp dir");
+        let home = d.path().join("home");
+        let xdg = d.path().join("xdg");
+        std::fs::create_dir_all(xdg.join("huggingface")).expect("mkdir");
+        std::fs::write(xdg.join("huggingface/token"), "hf_xdg").expect("write");
+        std::fs::write(d.path().join("elsewhere"), "hf_path").expect("write");
+        let base = || TokenSources {
+            xdg_cache_home: Some(xdg.as_os_str().to_owned()),
+            home: Some(home.as_os_str().to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(token_from(&base()), Some("hf_xdg".into()));
+        assert_eq!(
+            token_from(&TokenSources {
+                token_path: Some(d.path().join("elsewhere").into_os_string()),
+                ..base()
+            }),
+            Some("hf_path".into()),
+            "HF_TOKEN_PATH names the file outright"
+        );
+        // HF_HOME, when set, wins over XDG_CACHE_HOME, and a leading `~` is the home.
+        std::fs::create_dir_all(home.join("hfh")).expect("mkdir");
+        std::fs::write(home.join("hfh/token"), "hf_home").expect("write");
+        assert_eq!(
+            token_from(&TokenSources {
+                hf_home: Some("~/hfh".into()),
+                ..base()
+            }),
+            Some("hf_home".into())
+        );
+        // An empty XDG_CACHE_HOME is unset, not the current directory.
+        assert_eq!(
+            token_from(&TokenSources {
+                xdg_cache_home: Some("".into()),
+                ..base()
+            }),
+            None
         );
     }
 
