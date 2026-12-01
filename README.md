@@ -109,7 +109,11 @@ $ sift route unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
 ```
 
 It also knows where an engine can run: MLX weights go to LM Studio or mlx-lm on Apple
-Silicon, and nowhere on Linux or Windows.
+Silicon, and nowhere on Linux or Windows. Some engines run only some architectures:
+[webslm](https://github.com/maxgfr/webslm) runs the safetensors checkpoints of Llama,
+Mistral, Qwen2, Qwen3, Qwen3.5, LFM2 and LFM3 on the GPU or the CPU of any platform (and in
+the browser), so `sift route` sends a safetensors repo there only when its `config.json`
+names one of them.
 
 Adding an engine is a row in a table (`crates/sift-core/src/engine.rs`), not a code change.
 That's deliberate: the runtime landscape churns, and absorbing churn has to be trivial.
@@ -383,7 +387,7 @@ Named because a router that pretends to be the only tool is not trustworthy as a
   parsing, and it did it first.
 - [llmfit](https://github.com/AlexsJones/llmfit) — hardware detection and model scoring.
 - [LM Studio](https://lmstudio.ai), [Ollama](https://ollama.com),
-  [llama.cpp](https://github.com/ggml-org/llama.cpp),
+  [llama.cpp](https://github.com/ggml-org/llama.cpp), [webslm](https://github.com/maxgfr/webslm),
   [colibri](https://github.com/JustVugg/colibri) — the engines this recommends.
 - Apple's *[LLM in a Flash](https://arxiv.org/abs/2312.11514)* — the read-granularity
   result reproduced above.

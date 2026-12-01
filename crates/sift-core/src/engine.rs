@@ -45,6 +45,18 @@ pub fn format_of(name: &str, config: Option<&serde_json::Value>) -> Format {
     }
 }
 
+/// The architecture a `config.json` describes, as transformers names it (`model_type`).
+///
+/// A multimodal config states its own type at the top level and the text model's in a
+/// nested block; the text model's is the one an engine that runs only the language model
+/// cares about, so it wins.
+pub fn model_type_of(config: &serde_json::Value) -> Option<&str> {
+    ["text_config", "llm_config", "language_config"]
+        .iter()
+        .find_map(|b| config[*b]["model_type"].as_str())
+        .or_else(|| config["model_type"].as_str())
+}
+
 /// What an engine does when a model does not fit in memory.
 ///
 /// This is the axis that actually decides the recommendation, and the one no existing tool
@@ -117,6 +129,12 @@ pub struct Engine {
     /// anywhere else, and recommending it on Linux sends someone to `pip install` a
     /// package that cannot run.
     pub apple_silicon_only: bool,
+    /// The architectures it runs, as `config.json` names them (`model_type`). Empty means
+    /// any model its formats can hold, which is true of the general-purpose engines.
+    ///
+    /// A non-empty list is a promise kept in the safe direction: such an engine is only
+    /// recommended for a model whose architecture is known and listed, never on a guess.
+    pub architectures: &'static [&'static str],
 }
 
 /// The kind of machine routing is deciding for.
@@ -149,6 +167,16 @@ impl Engine {
         let format_here = format != Format::Mlx || host == Host::AppleSilicon;
         runs_here && format_here && self.formats.contains(&format)
     }
+
+    /// Whether this engine can run a model of `model_type` in `format` on `host`.
+    ///
+    /// An engine limited to some architectures runs nothing whose architecture is unknown:
+    /// a GGUF file or a bare safetensors file with no `config.json` beside it.
+    pub fn runs(&self, format: Format, host: Host, model_type: Option<&str>) -> bool {
+        self.reads(format, host)
+            && (self.architectures.is_empty()
+                || model_type.is_some_and(|t| self.architectures.contains(&t)))
+    }
 }
 
 /// An engine found on this machine.
@@ -173,6 +201,7 @@ pub const ENGINES: &[Engine] = &[
             "models that fit; on Apple Silicon its MLX runtime is near the memory-bandwidth limit",
         install: "https://lmstudio.ai",
         apple_silicon_only: false,
+        architectures: &[],
     },
     Engine {
         id: "ollama",
@@ -182,6 +211,7 @@ pub const ENGINES: &[Engine] = &[
         sweet_spot: "models that fit, with the simplest workflow",
         install: "https://ollama.com/download",
         apple_silicon_only: false,
+        architectures: &[],
     },
     Engine {
         id: "llama.cpp",
@@ -191,6 +221,7 @@ pub const ENGINES: &[Engine] = &[
         sweet_spot: "models that fit, with the most control over offload and cache types",
         install: "brew install llama.cpp",
         apple_silicon_only: false,
+        architectures: &[],
     },
     Engine {
         id: "mlx",
@@ -200,6 +231,31 @@ pub const ENGINES: &[Engine] = &[
         sweet_spot: "Apple Silicon, models that fit; fastest below ~14B",
         install: "pip install mlx-lm",
         apple_silicon_only: true,
+        architectures: &[],
+    },
+    Engine {
+        id: "webslm",
+        name: "webslm",
+        formats: &[Format::Safetensors],
+        // On the CPU it loads and pages like the llama.cpp family; on the GPU it refuses
+        // up front. The worse of the two is the honest label.
+        oversized: Oversized::Thrashes,
+        sweet_spot: "small models straight from their Hugging Face safetensors, on the GPU \
+                     or the CPU of any platform, and in the browser",
+        install: "brew install maxgfr/tap/webslm",
+        apple_silicon_only: false,
+        // The `model_type`s webslm loads, from `supported_model_types()` in its
+        // `webslm-models` crate.
+        architectures: &[
+            "llama",
+            "mistral",
+            "qwen2",
+            "qwen3",
+            "qwen3_5",
+            "qwen3_5_text",
+            "lfm2",
+            "lfm3",
+        ],
     },
     Engine {
         id: "colibri",
@@ -209,6 +265,7 @@ pub const ENGINES: &[Engine] = &[
         sweet_spot: "models far larger than memory, streaming experts from disk",
         install: "https://github.com/JustVugg/colibri",
         apple_silicon_only: false,
+        architectures: &[],
     },
 ];
 
@@ -296,6 +353,15 @@ fn candidate_paths(
             )
             .collect(),
         "colibri" => which("colibri").into_iter().collect(),
+        // Homebrew's prefixes are listed for the processes that started before the shell
+        // that put them on `PATH`.
+        "webslm" => which("webslm")
+            .into_iter()
+            .chain([
+                PathBuf::from("/opt/homebrew/bin/webslm"),
+                PathBuf::from("/usr/local/bin/webslm"),
+            ])
+            .collect(),
         _ => return None,
     };
     Some(paths)
@@ -387,15 +453,51 @@ pub fn route_on(
     usable: u64,
     installed: &[Installed],
 ) -> Recommendation {
+    route_model_on(host, model_bytes, format, None, usable, installed)
+}
+
+/// [`route`] for a model whose architecture is known (`model_type` from its
+/// `config.json`, see [`model_type_of`]), so that engines limited to some architectures
+/// can be recommended for the ones they run.
+pub fn route_model(
+    model_bytes: u64,
+    format: Format,
+    model_type: Option<&str>,
+    usable: u64,
+    installed: &[Installed],
+) -> Recommendation {
+    route_model_on(
+        Host::current(),
+        model_bytes,
+        format,
+        model_type,
+        usable,
+        installed,
+    )
+}
+
+/// [`route_model`] for an explicit host.
+pub fn route_model_on(
+    host: Host,
+    model_bytes: u64,
+    format: Format,
+    model_type: Option<&str>,
+    usable: u64,
+    installed: &[Installed],
+) -> Recommendation {
     let regime = Regime::classify(model_bytes, usable);
 
     let is_installed = |e: &Engine| installed.iter().any(|i| i.engine.id == e.id);
-    let readable_here = ENGINES.iter().any(|e| e.reads(format, host));
+    let runs = |e: &&Engine| e.runs(format, host, model_type);
+    let readable_here = ENGINES.iter().any(|e| e.runs(format, host, model_type));
+    // Something here reads the format, but only for other architectures.
+    let other_architectures = !readable_here && ENGINES.iter().any(|e| e.reads(format, host));
 
-    // Suitable means: runs here, reads this format, and does not fall over in this regime.
+    // Suitable means: runs here, reads this format and architecture, and does not fall over
+    // in this regime.
     let suitable: Vec<&Engine> = ENGINES
         .iter()
-        .filter(|e| e.reads(format, host))
+        .filter(runs)
         .filter(|e| match regime {
             Regime::Fits | Regime::Tight => true,
             Regime::Oversized => e.oversized == Oversized::Streams,
@@ -407,7 +509,7 @@ pub fn route_on(
     let avoid: Vec<(Engine, &'static str)> = if regime == Regime::Oversized {
         ENGINES
             .iter()
-            .filter(|e| e.reads(format, host))
+            .filter(runs)
             .filter(|e| e.oversized != Oversized::Streams)
             .filter(|e| is_installed(e))
             .map(|e| {
@@ -436,6 +538,16 @@ pub fn route_on(
     // to stand alone in `sift engines`, and spliced into the middle of another sentence it
     // produced "it only just fits — models that fit; on Apple Silicon … — so expect …".
     let reason = match (&chosen, regime) {
+        // A safetensors checkpoint of an architecture the engines that read the format here
+        // do not run.
+        (None, _) if other_architectures => match model_type {
+            Some(t) => {
+                format!("no known engine runs {t} checkpoints in this format on this platform")
+            }
+            None => "no known engine runs this format on this platform for a model of unknown \
+                     architecture"
+                .to_string(),
+        },
         // A safetensors checkpoint off a Mac: something reads the format, nothing that
         // runs here does.
         (None, _) if !readable_here && ENGINES.iter().any(|e| e.formats.contains(&format)) => {
@@ -685,6 +797,120 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(is_executable(&p));
         assert!(!is_executable(d.path()), "a directory is not a program");
+    }
+
+    #[test]
+    fn webslm_runs_the_safetensors_architectures_it_supports_anywhere() {
+        for host in [Host::Other, Host::AppleSilicon] {
+            let r = route_model_on(
+                host,
+                GIB,
+                Format::Safetensors,
+                Some("qwen3"),
+                12 * GIB,
+                &installed(&["webslm"]),
+            );
+            assert_eq!(r.engine.as_ref().map(|e| e.id), Some("webslm"), "{host:?}");
+            assert!(r.installed);
+        }
+        // Not installed: still the suggestion off a Mac, where nothing else reads
+        // safetensors.
+        let r = route_model_on(
+            Host::Other,
+            GIB,
+            Format::Safetensors,
+            Some("lfm2"),
+            12 * GIB,
+            &installed(&[]),
+        );
+        assert_eq!(r.engine.as_ref().map(|e| e.id), Some("webslm"));
+        assert!(!r.installed);
+    }
+
+    #[test]
+    fn webslm_is_never_recommended_for_an_architecture_it_does_not_run() {
+        let r = route_model_on(
+            Host::Other,
+            GIB,
+            Format::Safetensors,
+            Some("gemma3"),
+            12 * GIB,
+            &installed(&["webslm"]),
+        );
+        assert!(r.engine.is_none(), "{:?}", r.engine.map(|e| e.id));
+        assert!(r.reason.contains("gemma3"), "{}", r.reason);
+        // Unknown architecture: no guess either.
+        let r = route_on(
+            Host::Other,
+            GIB,
+            Format::Safetensors,
+            12 * GIB,
+            &installed(&["webslm"]),
+        );
+        assert!(r.engine.is_none());
+        // Nor any GGUF or MLX file, whatever the architecture.
+        let webslm = ENGINES.iter().find(|e| e.id == "webslm").unwrap();
+        assert!(!webslm.runs(Format::Gguf, Host::Other, Some("llama")));
+        assert!(!webslm.runs(Format::Mlx, Host::AppleSilicon, Some("llama")));
+        assert!(webslm.runs(Format::Safetensors, Host::Other, Some("qwen3_5_text")));
+    }
+
+    #[test]
+    fn general_engines_run_any_architecture_and_keep_their_rank() {
+        // mlx-lm is listed before webslm, so it stays first on a Mac when both are there.
+        let r = route_model_on(
+            Host::AppleSilicon,
+            GIB,
+            Format::Safetensors,
+            Some("qwen3"),
+            12 * GIB,
+            &installed(&["mlx", "webslm"]),
+        );
+        assert_eq!(r.engine.as_ref().map(|e| e.id), Some("mlx"));
+        let r = route_model_on(
+            Host::AppleSilicon,
+            GIB,
+            Format::Safetensors,
+            Some("gemma3"),
+            12 * GIB,
+            &installed(&["mlx", "webslm"]),
+        );
+        assert_eq!(r.engine.as_ref().map(|e| e.id), Some("mlx"));
+    }
+
+    #[test]
+    fn an_oversized_safetensors_model_names_webslm_to_avoid() {
+        let r = route_model_on(
+            Host::Other,
+            60 * GIB,
+            Format::Safetensors,
+            Some("llama"),
+            12 * GIB,
+            &installed(&["webslm"]),
+        );
+        assert!(r.engine.is_none());
+        assert!(r.avoid.iter().any(|(e, _)| e.id == "webslm"));
+    }
+
+    #[test]
+    fn the_text_model_type_is_read_from_a_nested_block() {
+        let nested = serde_json::json!({
+            "model_type": "qwen3_5",
+            "text_config": {"model_type": "qwen3_5_text"}
+        });
+        assert_eq!(model_type_of(&nested), Some("qwen3_5_text"));
+        assert_eq!(
+            model_type_of(&serde_json::json!({"model_type": "llama"})),
+            Some("llama")
+        );
+        assert_eq!(model_type_of(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn webslm_is_looked_for_on_path_and_in_homebrew() {
+        let paths = candidate_paths("webslm", None, None).unwrap();
+        assert!(paths.contains(&PathBuf::from("/opt/homebrew/bin/webslm")));
+        assert!(paths.contains(&PathBuf::from("/usr/local/bin/webslm")));
     }
 
     #[test]
