@@ -563,11 +563,12 @@ pub fn hf_url(repo: &str, file: &str) -> String {
 /// Build a HuggingFace resolve URL for a file at a revision: a branch, tag or commit.
 ///
 /// The file path is percent-encoded: a `#` or `?` in a file name would otherwise end the
-/// path, and a space would end the URL.
+/// path, and a space would end the URL. The revision is one segment, slashes and all: a
+/// pull request's `refs/pr/1` resolves only as `refs%2Fpr%2F1`.
 pub fn hf_url_at(repo: &str, revision: &str, file: &str) -> String {
     format!(
         "https://huggingface.co/{repo}/resolve/{}/{}",
-        crate::http::encode_path(revision),
+        crate::http::encode_segment(revision),
         crate::http::encode_path(file)
     )
 }
@@ -634,6 +635,21 @@ mod tests {
         assert_eq!(
             hf_url("allenai/OLMoE-1B-7B-0924-Instruct-GGUF", "olmoe-q4.gguf"),
             "https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/main/olmoe-q4.gguf"
+        );
+    }
+
+    #[test]
+    fn a_revision_with_a_slash_stays_one_path_segment() {
+        // A pull request's revision is `refs/pr/1`, and the hub's own PR file view links to
+        // `/blob/refs%2Fpr%2F1/...`. Sent with its slashes, `resolve/refs/pr/1/config.json`
+        // is a 404; the hub resolves only the encoded form.
+        assert_eq!(
+            hf_url_at("Qwen/Qwen3-0.6B", "refs/pr/1", "sub dir/config.json"),
+            "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/refs%2Fpr%2F1/sub%20dir/config.json"
+        );
+        assert_eq!(
+            hf_url_at("o/r", "abc123", "BF16/m.gguf"),
+            "https://huggingface.co/o/r/resolve/abc123/BF16/m.gguf"
         );
     }
 
