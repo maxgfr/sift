@@ -114,8 +114,9 @@ fn hub_repo_url(url: &str) -> Option<String> {
 /// A resolved model reference.
 #[derive(Debug)]
 pub enum Source {
-    /// A file on this machine.
-    Local(PathBuf),
+    /// A model on this machine: the file named, or every part of the split model it is
+    /// one shard of, in order.
+    Local(Vec<PathBuf>),
     /// A model on the network: one URL, or every part of a split model in order.
     Remote {
         urls: Vec<String>,
@@ -256,20 +257,44 @@ impl Source {
                 if p.is_dir() {
                     bail!("{}", directory_hint(&p));
                 }
-                Ok(Source::Local(p))
+                Ok(Source::Local(local_parts(&p)))
             }
             // A HuggingFace page URL — the `blob` form a browser shows, or `resolve` —
             // names a repo, a revision and a file. Read as a raw URL, the `blob` form
             // fetched an HTML page; read this way it is the file, with the repo's
             // config.json in reach.
             RepoRef::HubFile(f) => {
+                // One shard of a split model is read with the rest of its set, which only
+                // the repo listing can name.
+                let shard_base = hub::shard_position(&f.path).map(|(base, _, _)| base);
+                let set = match &shard_base {
+                    Some(_) => {
+                        let listing = hub::list_weights(&f.repo, Some(&f.revision))?;
+                        let indexed = hub::fetch_indexes(
+                            &f.repo,
+                            &f.revision,
+                            &listing.indexes,
+                            &listing.files,
+                        );
+                        parts_of(&listing.files, &indexed, &f.path)
+                    }
+                    None => None,
+                };
+                // A set is labelled as the model it is, not as the part that was named.
                 let label = RepoFile {
-                    path: f.path.clone(),
+                    path: match (&set, shard_base) {
+                        (Some(_), Some(base)) => base,
+                        _ => f.path.clone(),
+                    },
                     size: None,
                 }
                 .quant_label();
+                let parts = set.unwrap_or_else(|| vec![f.path.clone()]);
                 Ok(Source::Remote {
-                    urls: vec![hf_url_at(&f.repo, &f.revision, &f.path)],
+                    urls: parts
+                        .iter()
+                        .map(|p| hf_url_at(&f.repo, &f.revision, p))
+                        .collect(),
                     label: format!("{}:{label}", f.repo),
                     repo: Some(f.repo),
                     revision: f.revision,
@@ -309,7 +334,9 @@ impl Source {
     /// the filename.
     fn is_safetensors(&self) -> bool {
         match self {
-            Source::Local(p) => p.to_string_lossy().contains(".safetensors"),
+            Source::Local(paths) => paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains(".safetensors")),
             Source::Remote { urls, .. } => urls.iter().any(|u| u.contains(".safetensors")),
         }
     }
@@ -328,16 +355,22 @@ impl Source {
     pub fn read_shape(&self) -> Result<Loaded> {
         let safetensors = self.is_safetensors();
         match self {
-            Source::Local(p) if safetensors => {
-                let mut f =
-                    std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?;
-                let st = sift_core::model::Safetensors::parse(&mut f)
-                    .with_context(|| format!("reading {}", p.display()))?;
-                let config = local_config(p);
+            Source::Local(paths) if safetensors => {
+                let mut parts = Vec::with_capacity(paths.len());
+                for p in paths {
+                    let mut f = std::fs::File::open(p)
+                        .with_context(|| format!("opening {}", p.display()))?;
+                    parts.push(
+                        sift_core::model::Safetensors::parse(&mut f)
+                            .with_context(|| format!("reading {}", p.display()))?,
+                    );
+                }
+                let first = paths.first().context("a model with no parts")?;
+                let config = local_config(first);
                 Ok(Loaded {
-                    shape: sift_core::model::safetensors::model_shape(vec![st], config.as_ref()),
+                    shape: sift_core::model::safetensors::model_shape(parts, config.as_ref()),
                     fetched: None,
-                    format: sift_core::engine::format_of(&p.to_string_lossy(), config.as_ref()),
+                    format: sift_core::engine::format_of(&first.to_string_lossy(), config.as_ref()),
                     gguf: None,
                     model_type: config
                         .as_ref()
@@ -345,13 +378,18 @@ impl Source {
                         .map(str::to_owned),
                 })
             }
-            Source::Local(p) => {
-                let g = Gguf::open(p).with_context(|| format!("reading {}", p.display()))?;
+            Source::Local(paths) => {
+                let parts = paths
+                    .iter()
+                    .map(|p| Gguf::open(p).with_context(|| format!("reading {}", p.display())))
+                    .collect::<Result<Vec<_>>>()?;
+                let shape = sift_core::model::ModelShape::sharded(&parts)
+                    .context("a model with no parts")?;
                 Ok(Loaded {
-                    shape: g.shape(),
+                    shape,
                     fetched: None,
                     format: sift_core::engine::Format::Gguf,
-                    gguf: Some(g),
+                    gguf: parts.into_iter().next(),
                     model_type: None,
                 })
             }
@@ -421,9 +459,57 @@ impl Source {
     /// How to describe this source to a human.
     pub fn label(&self) -> String {
         match self {
-            Source::Local(p) => p.display().to_string(),
+            Source::Local(paths) => paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             Source::Remote { label, .. } => label.clone(),
         }
+    }
+}
+
+/// Every part of the split model `path` belongs to, in shard order, when `files` holds all
+/// of them. `None` for a file that is a model on its own, or a part of an incomplete set.
+///
+/// A reference to one shard — a `-00002-of-00003` file, a browser URL to one — names a
+/// model whose other parts hold the rest of its tensors. Read alone, every figure covers
+/// that part only, and `route` and `plan` sized a fraction of the model without a word.
+fn parts_of(
+    files: &[RepoFile],
+    indexed: &[(String, Vec<String>)],
+    path: &str,
+) -> Option<Vec<String>> {
+    models(files, indexed)
+        .into_iter()
+        .find(|m| m.split && m.parts.iter().any(|p| p == path))
+        .map(|m| m.parts)
+}
+
+/// Every part of the split model a local file belongs to, found beside it; the file
+/// alone when it is not a shard or its set is not all there.
+fn local_parts(path: &Path) -> Vec<PathBuf> {
+    let alone = || vec![path.to_path_buf()];
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return alone();
+    };
+    if hub::shard_position(name).is_none() {
+        return alone();
+    }
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return alone();
+    };
+    let files: Vec<RepoFile> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|path| RepoFile { path, size: None })
+        .collect();
+    match parts_of(&files, &[], name) {
+        Some(parts) => parts.into_iter().map(|p| path.with_file_name(p)).collect(),
+        None => alone(),
     }
 }
 
@@ -707,6 +793,68 @@ mod tests {
             .to_string();
         assert!(err.contains("is a directory"), "{err}");
         assert!(err.contains("model.safetensors"), "{err}");
+    }
+
+    /// A safetensors file holding one F32 tensor of `n` elements.
+    fn safetensors_file(path: &Path, name: &str, n: u64) {
+        let header = format!(
+            r#"{{"{name}":{{"dtype":"F32","shape":[{n}],"data_offsets":[0,{}]}}}}"#,
+            n * 4
+        );
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.resize(bytes.len() + (n * 4) as usize, 0);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_local_shard_is_read_with_every_other_part_of_its_model() {
+        // `sift route model-00001-of-00002.safetensors` sized half the model and routed on
+        // it, saying nothing: each shard holds only its own slice of the tensors.
+        let d = tempfile::tempdir().unwrap();
+        safetensors_file(&d.path().join("model-00001-of-00002.safetensors"), "a", 16);
+        safetensors_file(&d.path().join("model-00002-of-00002.safetensors"), "b", 48);
+        // A part of some other set beside it is not part of this one.
+        safetensors_file(&d.path().join("other-00001-of-00002.safetensors"), "c", 8);
+
+        let second = d.path().join("model-00002-of-00002.safetensors");
+        let shape = Source::resolve(second.to_str().unwrap(), None)
+            .unwrap()
+            .read_shape()
+            .unwrap()
+            .shape;
+        assert_eq!(shape.shard_count, 2);
+        assert_eq!(shape.total_tensor_bytes(), (16 + 48) * 4);
+
+        // A set missing a part cannot be read as a whole, so the file stays on its own.
+        let lone = d.path().join("other-00001-of-00002.safetensors");
+        let shape = Source::resolve(lone.to_str().unwrap(), None)
+            .unwrap()
+            .read_shape()
+            .unwrap()
+            .shape;
+        assert_eq!(shape.shard_count, 1);
+    }
+
+    #[test]
+    fn a_hub_shard_is_widened_to_its_complete_set() {
+        let files = vec![
+            f("Q4_K_M/M-Q4_K_M-00002-of-00003.gguf", 1),
+            f("Q4_K_M/M-Q4_K_M-00001-of-00003.gguf", 1),
+            f("Q4_K_M/M-Q4_K_M-00003-of-00003.gguf", 1),
+            f("M-Q8_0-00001-of-00002.gguf", 1),
+            f("M-Q2_K.gguf", 1),
+        ];
+        assert_eq!(
+            parts_of(&files, &[], "Q4_K_M/M-Q4_K_M-00002-of-00003.gguf"),
+            Some(vec![
+                "Q4_K_M/M-Q4_K_M-00001-of-00003.gguf".to_string(),
+                "Q4_K_M/M-Q4_K_M-00002-of-00003.gguf".to_string(),
+                "Q4_K_M/M-Q4_K_M-00003-of-00003.gguf".to_string(),
+            ])
+        );
+        assert_eq!(parts_of(&files, &[], "M-Q8_0-00001-of-00002.gguf"), None);
+        assert_eq!(parts_of(&files, &[], "M-Q2_K.gguf"), None);
     }
 
     #[test]

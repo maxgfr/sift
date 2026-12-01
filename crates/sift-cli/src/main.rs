@@ -1092,7 +1092,12 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
     }
 
     println!("{}", src.label());
-    if let Some((index, count)) = gguf.as_ref().and_then(|g| g.split()) {
+    // Only when the other parts were not found: a shard read with its set is the model.
+    if let Some((index, count)) = gguf
+        .as_ref()
+        .and_then(|g| g.split())
+        .filter(|_| shape.shard_count == 1)
+    {
         println!(
             "  warning          shard {index} of {count}: every figure below covers this part\n\
              {:>19}only. `sift fit` on the repo sums every part of a split model.",
