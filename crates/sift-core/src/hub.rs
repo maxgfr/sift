@@ -391,13 +391,7 @@ impl Listing {
 /// matrices are left out: they are GGUF files and not models. `revision` is a branch, tag
 /// or commit; `None` is the default branch.
 pub fn list_weights(repo: &str, revision: Option<&str>) -> Result<Listing, HubError> {
-    let url = match revision {
-        Some(rev) => format!(
-            "https://huggingface.co/api/models/{repo}/revision/{}?blobs=true",
-            crate::http::encode_path(rev)
-        ),
-        None => format!("https://huggingface.co/api/models/{repo}?blobs=true"),
-    };
+    let url = listing_url(repo, revision);
     let curl = crate::http::Curl::new(&url, ["-L", "--fail", "--max-time", "30"]);
     let authenticated = curl.authenticated();
     let out = curl.output()?;
@@ -497,6 +491,20 @@ pub fn fetch_config(repo: &str, revision: &str) -> Option<(serde_json::Value, u6
     }
     let value = serde_json::from_slice(&out.stdout).ok()?;
     Some((value, out.stdout.len() as u64))
+}
+
+/// The hub API URL that lists `repo` at `revision`.
+///
+/// The revision is one path segment, slashes included: the API answers 404 for
+/// `revision/refs/pr/1` and lists the pull request for `revision/refs%2Fpr%2F1`.
+fn listing_url(repo: &str, revision: Option<&str>) -> String {
+    match revision {
+        Some(rev) => format!(
+            "https://huggingface.co/api/models/{repo}/revision/{}?blobs=true",
+            crate::http::encode_segment(rev)
+        ),
+        None => format!("https://huggingface.co/api/models/{repo}?blobs=true"),
+    }
 }
 
 /// A file on HuggingFace named by its web URL.
@@ -644,6 +652,23 @@ mod tests {
         );
         // `ls` hands over local paths, which on Windows use backslashes.
         assert!(f("C:\\Users\\u\\.lmstudio\\models\\o\\r\\mmproj-F16.gguf").is_adjunct());
+    }
+
+    #[test]
+    fn a_pull_request_revision_is_listed_as_one_segment() {
+        // What the hub's PR file view links to: `/blob/refs%2Fpr%2F1/...`, decoded to the
+        // revision `refs/pr/1`. The listing must send it back encoded, or it is a 404.
+        let f = parse_hub_url("https://huggingface.co/o/r/blob/refs%2Fpr%2F1/config.json")
+            .expect("a hub file URL");
+        assert_eq!(f.revision, "refs/pr/1");
+        assert_eq!(
+            listing_url(&f.repo, Some(&f.revision)),
+            "https://huggingface.co/api/models/o/r/revision/refs%2Fpr%2F1?blobs=true"
+        );
+        assert_eq!(
+            listing_url("o/r", None),
+            "https://huggingface.co/api/models/o/r?blobs=true"
+        );
     }
 
     #[test]

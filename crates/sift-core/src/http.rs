@@ -69,12 +69,26 @@ pub fn is_huggingface(url: &str) -> bool {
 /// HuggingFace file names can hold spaces, `#`, `?` and brackets. Unencoded, the first
 /// two end the path early and curl reads the last as a glob range.
 pub fn encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
+    encode(path, true)
+}
+
+/// Percent-encode one path segment, `/` included.
+///
+/// For a revision: a pull request's is `refs/pr/1` and a branch can be `feature/x`, and
+/// the hub resolves them only as one segment, `refs%2Fpr%2F1`. With its slashes kept, the
+/// URL names a different path and the hub answers 404.
+pub fn encode_segment(segment: &str) -> String {
+    encode(segment, false)
+}
+
+fn encode(s: &str, keep_slash: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
+            b'/' if keep_slash => out.push('/'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
