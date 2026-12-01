@@ -412,7 +412,7 @@ Buffers:            2048 kB
         use super::super::cgroup::CgroupMemory;
         let limit = CgroupMemory {
             limit: 2 << 30,
-            usage: Some(512 << 20),
+            available: Some((2 << 30) - (512 << 20)),
         };
         let f = facts_from(SAMPLE, Some(limit), None);
         assert_eq!(
@@ -426,7 +426,7 @@ Buffers:            2048 kB
         // A limit above physical RAM binds nothing and is not reported.
         let loose = CgroupMemory {
             limit: 64 << 30,
-            usage: None,
+            available: None,
         };
         let f = facts_from(SAMPLE, Some(loose), None);
         assert_eq!(f.ram_bytes, 16_333_816 * 1024);
