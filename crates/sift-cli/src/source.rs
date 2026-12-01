@@ -139,6 +139,9 @@ pub struct Loaded {
     /// The parsed GGUF directory of the first part, kept so a caller that needs its byte
     /// offsets does not fetch the header a second time.
     pub gguf: Option<Gguf>,
+    /// The architecture as `config.json` names it, for a safetensors model that has one.
+    /// Routing needs it for engines that run only some architectures.
+    pub model_type: Option<String>,
 }
 
 /// The `config.json` beside a local safetensors file, if there is one.
@@ -336,6 +339,10 @@ impl Source {
                     fetched: None,
                     format: sift_core::engine::format_of(&p.to_string_lossy(), config.as_ref()),
                     gguf: None,
+                    model_type: config
+                        .as_ref()
+                        .and_then(sift_core::engine::model_type_of)
+                        .map(str::to_owned),
                 })
             }
             Source::Local(p) => {
@@ -345,6 +352,7 @@ impl Source {
                     fetched: None,
                     format: sift_core::engine::Format::Gguf,
                     gguf: Some(g),
+                    model_type: None,
                 })
             }
             Source::Remote {
@@ -378,6 +386,10 @@ impl Source {
                     fetched: Some(Fetched { header, config: n }),
                     format: sift_core::engine::format_of(&urls[0], config.as_ref()),
                     gguf: None,
+                    model_type: config
+                        .as_ref()
+                        .and_then(sift_core::engine::model_type_of)
+                        .map(str::to_owned),
                 })
             }
             Source::Remote { urls, .. } => {
@@ -400,6 +412,7 @@ impl Source {
                     fetched: Some(Fetched { header, config: 0 }),
                     format: sift_core::engine::Format::Gguf,
                     gguf: parts.into_iter().next(),
+                    model_type: None,
                 })
             }
         }

@@ -497,7 +497,13 @@ fn cmd_route(src: &Source, context_tokens: u64, json: bool) -> Result<()> {
     // model to an in-memory engine that `fit` had just said does not fit at this context.
     let kv = model::infer_kv_shape(&shape).map(|k| k.bytes_at(context_tokens, model::KV_F16_BYTES));
     let footprint = size.saturating_add(kv.unwrap_or(0));
-    let rec = sift_core::engine::route(footprint, format, usable, &installed);
+    let rec = sift_core::engine::route_model(
+        footprint,
+        format,
+        loaded.model_type.as_deref(),
+        usable,
+        &installed,
+    );
 
     if json {
         println!(
@@ -731,6 +737,7 @@ fn cmd_engines(json: bool) -> Result<()> {
                     "name": e.name,
                     "formats": e.formats,
                     "oversized": e.oversized,
+                    "architectures": e.architectures,
                     "sweet_spot": e.sweet_spot,
                     "install": e.install,
                     "found": found.is_some(),
@@ -1013,6 +1020,7 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
         fetched,
         format,
         gguf,
+        ..
     } = src.read_shape()?;
 
     // Payload size is authoritative for remote files: the server's Content-Length covers
