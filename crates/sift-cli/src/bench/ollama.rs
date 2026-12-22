@@ -31,6 +31,8 @@ pub fn server_is_up(port: u16) -> bool {
     Command::new("curl")
         .args([
             "-sS",
+            "--noproxy",
+            "*",
             "--fail",
             "-o",
             "/dev/null",
@@ -72,6 +74,8 @@ fn get_json(port: u16, path: &str) -> Result<serde_json::Value> {
     let out = Command::new("curl")
         .args([
             "-sS",
+            "--noproxy",
+            "*",
             "--fail",
             "--max-time",
             "5",
@@ -101,6 +105,8 @@ pub fn measure_once(port: u16, model: &str, prompt: &str, max_tokens: u32) -> Re
     let out = Command::new("curl")
         .args([
             "-sS",
+            "--noproxy",
+            "*",
             "--max-time",
             "600",
             "-H",

@@ -258,7 +258,23 @@ impl Command {
     }
 }
 
+/// End quietly when the reader of a pipe is gone, as in `sift ls | head`.
+///
+/// `println!` panics on a closed stdout, which this binary would turn into an abort: a
+/// crash report for having printed enough. 141 is what a shell shows for `SIGPIPE`.
+fn exit_quietly_on_a_closed_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|m| m.starts_with("failed printing to stdout")) {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    exit_quietly_on_a_closed_pipe();
     let command = Cli::parse().command;
     let json = command.json();
     if let Err(e) = run(command) {
