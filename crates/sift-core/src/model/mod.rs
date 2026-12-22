@@ -155,6 +155,25 @@ impl ModelShape {
         &self.tensors
     }
 
+    /// Whether this holds a small part of the model its header describes.
+    ///
+    /// A prediction head or a lookup table split into a GGUF of its own keeps the header
+    /// of the whole model. Fewer than half of the layers is not that model; a few missing
+    /// can be, since headers count prediction layers that a file leaves out.
+    pub fn is_fragment(&self) -> bool {
+        let layers: std::collections::HashSet<&str> = self
+            .tensors
+            .iter()
+            .filter_map(|t| t.name.strip_prefix("blk.")?.split('.').next())
+            .collect();
+        if layers.is_empty() {
+            let mut names = self.tensors.iter().map(|t| &t.name).peekable();
+            return names.peek().is_some() && names.all(|n| is_lookup_table(n));
+        }
+        let declared = self.facts.block_count.unwrap_or(0);
+        (layers.len() as u64) < declared.div_ceil(2)
+    }
+
     /// Look a tensor up by exact name, across every shard.
     pub fn tensor(&self, name: &str) -> Option<&TensorEntry> {
         self.tensors.iter().find(|t| t.name == name)
@@ -379,17 +398,33 @@ pub fn is_off_decoder(name: &str) -> bool {
     )
 }
 
+/// Whether a tensor is a table of which a token reads a few rows.
+///
+/// Per-layer embeddings (Gemma) and n-gram memories (Qwen4, Engram) are indexed by token
+/// id, so however large the table is, a token reads kilobytes of it. It has to be stored,
+/// so it counts toward the size; it is a third of some models and never their traffic.
+pub fn is_lookup_table(name: &str) -> bool {
+    [
+        "per_layer_token_embd",
+        "embed_tokens_per_layer",
+        ".engram.embed.",
+        "ngram_embedding",
+    ]
+    .iter()
+    .any(|table| name.contains(table))
+}
+
 /// Bytes a single generated token reads, and the MoE shape behind the figure when there is
 /// one.
 ///
 /// The one place `fit`, `ls` and `plan` get traffic from. Routed experts count at the
-/// activation ratio; everything else in the text decoder counts in full; encoders and MTP
-/// heads count not at all (see [`is_off_decoder`]).
+/// activation ratio; everything else in the text decoder counts in full; encoders, MTP
+/// heads and lookup tables count not at all (see [`is_off_decoder`], [`is_lookup_table`]).
 pub fn token_traffic(g: &ModelShape) -> (TokenTraffic, Option<MoeShape>) {
     let decoder: u64 = g
         .tensors()
         .iter()
-        .filter(|t| !is_off_decoder(&t.name))
+        .filter(|t| !is_off_decoder(&t.name) && !is_lookup_table(&t.name))
         .map(|t| t.size_bytes)
         .fold(0, u64::saturating_add);
     let moe = infer_moe_shape(g);
@@ -566,11 +601,13 @@ enum ExpertIndex {
 /// layers.3.ffn.experts.5.w1.weight                   DeepSeek-V4
 /// model.layers.3.mlp.experts.gate_proj.weight        MLX stacked; experts are dims[0]
 /// model.layers.3.block_sparse_moe.input_linear.weight  Granite 4; experts are dims[0]
+/// model.language_model.layers.3.experts.gate_up_proj  Gemma 4; experts are dims[0]
+/// backbone.layers.3.mixer.experts.5.up_proj.weight   Nemotron 3
 /// block.3.mlp.mlp1_weight.blocks                     gpt-oss original; experts are dims[0]
 /// ```
 ///
 /// Quantization side tensors (`qweight`, `scales`, `qzeros`, MLX `biases`, FP8
-/// `weight_scale_inv`) are counted too: they are read with the weights on every access,
+/// `weight_scale_inv`, TQ `tq_words`) are counted too: they are read with the weights on every access,
 /// and leaving them out understates a quantized model's expert traffic. Routers, shared
 /// experts and plain biases are not routed-expert weights and never match.
 fn classify_expert_tensor(name: &str, dims: &[u64]) -> Option<(u64, ExpertIndex)> {
@@ -619,7 +656,10 @@ fn classify_expert_tensor(name: &str, dims: &[u64]) -> Option<(u64, ExpertIndex)
     let layer = layer.parse().ok()?;
 
     let (block, rest) = rest.split_once('.')?;
-    if !matches!(block, "mlp" | "block_sparse_moe" | "feed_forward" | "ffn") {
+    if !matches!(
+        block,
+        "mlp" | "block_sparse_moe" | "feed_forward" | "ffn" | "mixer" | "experts"
+    ) {
         return None;
     }
     // The weight itself under every name a quantizer gives it, and the side tensors read
@@ -637,7 +677,7 @@ fn classify_expert_tensor(name: &str, dims: &[u64]) -> Option<(u64, ExpertIndex)
                 | "weight_scale"
                 | "weight_scale_inv"
                 | "trellis"
-        )
+        ) || s.starts_with("tq_")
     };
     let proj = |s: &str| {
         matches!(
@@ -661,7 +701,11 @@ fn classify_expert_tensor(name: &str, dims: &[u64]) -> Option<(u64, ExpertIndex)
             }
         }
     }
-    let rest = rest.strip_prefix("experts.")?;
+    // Gemma 4 keeps the experts beside the layer's own MLP: `layers.N.experts.{proj}`.
+    let rest = match block {
+        "experts" => rest,
+        _ => rest.strip_prefix("experts.")?,
+    };
     match rest.split_once('.') {
         // Per expert: `experts.{j}.{proj}.{suffix}`.
         Some((j, tail)) if j.bytes().all(|b| b.is_ascii_digit()) => {
@@ -1018,6 +1062,62 @@ mod tests {
             moe.total_expert_bytes, 106,
             "biases and the router are not expert weights"
         );
+    }
+
+    #[test]
+    fn moe_layouts_of_late_2026_are_recognised() {
+        // google/gemma-4-26B-A4B-it: experts beside the block's own MLP, not inside it.
+        // nvidia/Nemotron-3: `backbone.layers.N.mixer`. A TQ-packed MLX conversion.
+        for (name, dims, experts) in [
+            (
+                "model.language_model.layers.3.experts.gate_up_proj",
+                &[128, 1408, 2816][..],
+                128,
+            ),
+            (
+                "backbone.layers.3.mixer.experts.0.down_proj.weight",
+                &[2688, 1856],
+                1,
+            ),
+            (
+                "language_model.layers.3.ffn.experts.down_proj.tq_words",
+                &[384, 5120, 180],
+                384,
+            ),
+        ] {
+            let moe = infer_moe_shape(&shape_of(vec![entry(name, dims, 10)], ArchFacts::default()));
+            assert_eq!(moe.map(|m| m.experts_per_layer), Some(experts), "{name}");
+        }
+        let dense = [
+            "backbone.layers.3.mixer.in_proj.weight",
+            "backbone.layers.3.mixer.shared_experts.up_proj.weight",
+            "model.language_model.layers.3.router.proj.weight",
+        ];
+        let t = dense.iter().map(|n| entry(n, &[8, 8, 8], 10)).collect();
+        assert!(infer_moe_shape(&shape_of(t, ArchFacts::default())).is_none());
+    }
+
+    #[test]
+    fn a_per_layer_lookup_table_has_to_fit_but_is_not_read_per_token() {
+        // unsloth/Qwen4-35B-A3B-GGUF: 11.5 of its 35.2 GB is one n-gram table, of which a
+        // token reads a few rows. Counted in full, it quadrupled the traffic of the model.
+        for table in [
+            "per_layer_token_embd.weight",
+            "model.language_model.embed_tokens_per_layer.weight",
+            "layers.2.engram.embed.weight",
+            "layers.2.engram.embed.scale",
+            "model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_7.weight",
+        ] {
+            let shape = shape_of(
+                vec![
+                    entry(table, &[4, 4], 900),
+                    entry("blk.0.attn_q.weight", &[4, 4], 100),
+                ],
+                ArchFacts::default(),
+            );
+            assert_eq!(shape.total_tensor_bytes(), 1000);
+            assert_eq!(token_traffic(&shape).0.total(), 100, "{table}");
+        }
     }
 
     #[test]

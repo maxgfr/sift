@@ -563,14 +563,15 @@ fn download_glob(base_path: &str, parts: &[String]) -> String {
 ///
 /// The filename filter catches `mmproj-*` and `eagle3-*`; this catches the same things
 /// shipped under any other name, by what their own headers say they are: a multimodal
-/// projector (`clip`), or a speculative-decoding head (EAGLE, DFlash, Medusa) that only
-/// runs beside the model it was trained for.
+/// projector (`clip`), a speculative-decoding head (EAGLE, DFlash, Medusa) that only runs
+/// beside the model it was trained for, or a few layers of a model split off into a file.
 fn not_a_model(shape: &model::ModelShape) -> Option<&'static str> {
     match shape.architecture()? {
         "clip" => Some("a vision or audio projector, not a model"),
         "eagle" | "eagle3" | "dflash" | "medusa" => {
             Some("a speculative-decoding head, which runs only beside its model")
         }
+        _ if shape.is_fragment() => Some("a part of its model, such as a prediction head"),
         _ => None,
     }
 }
@@ -1309,6 +1310,37 @@ mod sweep_tests {
             1,
         );
         assert!(not_a_model(&llm).is_none());
+    }
+
+    #[test]
+    fn a_file_with_a_few_of_the_model_s_layers_is_not_the_model() {
+        // unsloth/Qwen4-35B-A3B-GGUF's multi-token-prediction head declares the
+        // architecture and the 41 layers of the model it belongs to, and holds the last
+        // one. ISTA-DASLab's repo keeps the model's n-gram table in a file of its own.
+        let shape = |layers: &[u64], extra: &str| {
+            let tensors = layers
+                .iter()
+                .map(|n| format!("blk.{n}.attn_q.weight"))
+                .chain([extra.to_string()])
+                .map(|name| model::TensorEntry {
+                    name,
+                    dims: vec![1],
+                    n_elems: 1,
+                    size_bytes: 1,
+                })
+                .collect();
+            let facts = model::ArchFacts {
+                architecture: Some("qwen4exp".into()),
+                block_count: Some(41),
+                ..Default::default()
+            };
+            model::ModelShape::new(facts, tensors, 1)
+        };
+        assert!(not_a_model(&shape(&[40], "token_embd.weight")).is_some());
+        assert!(not_a_model(&shape(&[], "per_layer_token_embd.weight")).is_some());
+        // A header that counts a prediction head the file leaves out is still the model
+        let trunk: Vec<u64> = (0..40).collect();
+        assert!(not_a_model(&shape(&trunk, "token_embd.weight")).is_none());
     }
 
     fn file(path: &str, size: u64) -> hub::RepoFile {

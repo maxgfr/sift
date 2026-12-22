@@ -65,8 +65,10 @@ impl RepoFile {
     /// as the weights and parse as GGUF. Listed as quantizations, a 0.8 GB projector was
     /// the smallest "model" in the table and got recommended.
     ///
-    /// Speculative-decoding heads are adjuncts too: an EAGLE3 or DFlash draft runs only
-    /// beside the model it was trained on, and a 1.7 GB one "fitted" and was recommended.
+    /// Speculative-decoding heads are adjuncts too: an EAGLE3, DFlash or DSpark draft, or a
+    /// multi-token-prediction head split off its model, runs only beside that model, and a
+    /// 1.7 GB one "fitted" and was recommended. The other way round, `…-mtp.gguf`, is a
+    /// model that kept its head.
     pub fn is_adjunct(&self) -> bool {
         // Cut at either separator: `ls` passes local paths, backslashed on Windows.
         let file = self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path);
@@ -75,6 +77,9 @@ impl RepoFile {
             || lower.contains("imatrix")
             || lower.starts_with("eagle")
             || lower.starts_with("dflash")
+            || lower.starts_with("mtp-")
+            || lower.starts_with("dspark")
+            || lower.contains("-dspark")
             || lower.contains("_draft_model")
     }
 
@@ -1003,5 +1008,26 @@ mod shard_tests {
     #[test]
     fn silence_from_curl_still_yields_a_sentence() {
         assert!(describe_curl_failure("   ", false).contains("no such repo"));
+    }
+
+    #[test]
+    fn draft_heads_of_late_2026_are_adjuncts() {
+        // `sift fit unsloth/Qwen4-35B-A3B-GGUF` recommended a 3.8 GB multi-token-prediction
+        // head, the only thing in the repo that fits, as the model to download.
+        let f = |path: &str| RepoFile {
+            path: path.into(),
+            size: None,
+        };
+        for adjunct in [
+            "MTP/mtp-Qwen4-35B-A3B-BF16.gguf",
+            "mtp-gemma-4-26B-A4B-it.gguf",
+            "dspark-Inkling-2-Mini-Q8_0.gguf",
+            "DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+        ] {
+            assert!(f(adjunct).is_adjunct(), "{adjunct}");
+        }
+        for model in ["Qwen4-35B-A3B-oQ4-mtp.gguf", "Sparky-7B-Q4_K_M.gguf"] {
+            assert!(!f(model).is_adjunct(), "{model}");
+        }
     }
 }

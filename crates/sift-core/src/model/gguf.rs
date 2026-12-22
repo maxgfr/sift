@@ -377,6 +377,11 @@ impl Gguf {
             for _ in 0..n_dims {
                 dims.push(r.u64()?);
             }
+            // Some converters write every tensor with rank 4. ggml ignores trailing ones
+            // (`ggml_n_dims`), and a rank-4 expert stack would not be read as one.
+            while dims.len() > 1 && dims.last() == Some(&1) {
+                dims.pop();
+            }
             let dtype = GgmlType(r.u32()?);
             let rel_offset = r.u64()?;
             // Checked once here so every later product and sum on this tensor is safe.
@@ -555,6 +560,25 @@ mod tests {
         b.extend_from_slice(&12u32.to_le_bytes()); // Q4_K
         b.extend_from_slice(&0u64.to_le_bytes()); // rel offset
         b
+    }
+
+    #[test]
+    fn trailing_dimensions_of_one_are_padding() {
+        // unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF writes every tensor with rank 4, so
+        // its experts read as [768, 4096, 512, 1] and the model as dense. ggml counts
+        // dimensions the same way (`ggml_n_dims`).
+        let mut b = synth();
+        // The rank, before three dimensions, a type and an offset.
+        let at = b.len() - 12 - 3 * 8 - 4;
+        assert_eq!(b[at..at + 4], 3u32.to_le_bytes());
+        b[at..at + 4].copy_from_slice(&4u32.to_le_bytes());
+        let after_dims = b.len() - 12;
+        b.splice(after_dims..after_dims, 1u64.to_le_bytes());
+        let g = Gguf::parse(Cursor::new(b)).expect("parse");
+        assert_eq!(g.tensors[0].dims, [2048, 768, 128]);
+        assert_eq!(g.tensors[0].size_bytes(), Some(884_736 * 128));
+        let moe = crate::model::infer_moe_shape(&g.shape()).expect("moe");
+        assert_eq!(moe.experts_per_layer, 128);
     }
 
     #[test]
