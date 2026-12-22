@@ -33,6 +33,28 @@ fn a_reader_that_leaves_is_not_a_crash() {
     assert_eq!(stderr, "");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_full_disk_is_not_taken_for_a_reader_that_left() {
+    // `sift ls --json > models.json` on a full disk left a truncated file and not a word.
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 0; exec \"$0\" engines > \"$HOME/out\"",
+        ])
+        .arg(env!("CARGO_BIN_EXE_sift"))
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("error: failed printing to stdout"),
+        "{stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
 #[test]
 fn a_proxy_does_not_hide_a_local_engine() {
     // With `http_proxy` set, curl asked the proxy for 127.0.0.1 and `bench` reported that

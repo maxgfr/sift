@@ -263,13 +263,23 @@ impl Command {
 /// `println!` panics on a closed stdout, which this binary would turn into an abort: a
 /// crash report for having printed enough. 141 is what a shell shows for `SIGPIPE`.
 fn exit_quietly_on_a_closed_pipe() {
+    let closed: &[&str] = if cfg!(windows) {
+        &["(os error 109)", "(os error 232)"]
+    } else {
+        &["(os error 32)"]
+    };
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let message = info.payload().downcast_ref::<String>();
-        if message.is_some_and(|m| m.starts_with("failed printing to stdout")) {
+        let Some(message) = message.filter(|m| m.starts_with("failed printing to stdout")) else {
+            return default(info);
+        };
+        if closed.iter().any(|code| message.contains(code)) {
             std::process::exit(141);
         }
-        default(info);
+        // A full disk, say: the output is cut short, and only this tells.
+        eprintln!("error: {message}");
+        std::process::exit(1);
     }));
 }
 
