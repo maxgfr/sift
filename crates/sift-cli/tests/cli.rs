@@ -56,6 +56,24 @@ fn a_full_disk_is_not_taken_for_a_reader_that_left() {
 }
 
 #[test]
+fn the_deprecated_name_of_the_huggingface_cache_still_counts() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("cache");
+    let snapshot = cache.join("models--org--M-GGUF/snapshots/aaa");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(snapshot.join("M-Q4_K_M.gguf"), "x").unwrap();
+    let out = sift(home.path())
+        .args(["ls", "--json"])
+        .env_remove("HF_HUB_CACHE")
+        .env("HUGGINGFACE_HUB_CACHE", &cache)
+        .env("HF_HOME", home.path().join("elsewhere"))
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(listed.contains("M-Q4_K_M.gguf"), "{listed}");
+}
+
+#[test]
 fn a_proxy_does_not_hide_a_local_engine() {
     // With `http_proxy` set, curl asked the proxy for 127.0.0.1 and `bench` reported that
     // no engine was serving.

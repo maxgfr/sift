@@ -64,6 +64,7 @@ pub fn discover() -> Vec<LocalModel> {
     found.extend(hf_cache_models(&hf_cache_dir(
         &home,
         std::env::var_os("HF_HUB_CACHE"),
+        std::env::var_os("HUGGINGFACE_HUB_CACHE"),
         std::env::var_os("HF_HOME"),
         std::env::var_os("XDG_CACHE_HOME"),
     )));
@@ -87,12 +88,13 @@ fn lmstudio_models_dir(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".lmstudio/models"))
 }
 
-/// The HuggingFace cache, found as `huggingface_hub` finds it: `HF_HUB_CACHE`, else `hub`
-/// in `HF_HOME`, which defaults to `$XDG_CACHE_HOME/huggingface` and then to
-/// `~/.cache/huggingface`.
+/// The HuggingFace cache, found as `huggingface_hub` finds it: `HF_HUB_CACHE`, or its
+/// deprecated name `HUGGINGFACE_HUB_CACHE`, else `hub` in `HF_HOME`, which defaults to
+/// `$XDG_CACHE_HOME/huggingface` and then to `~/.cache/huggingface`.
 fn hf_cache_dir(
     home: &Path,
     hub_cache: Option<OsString>,
+    old_hub_cache: Option<OsString>,
     hf_home: Option<OsString>,
     xdg_cache_home: Option<OsString>,
 ) -> PathBuf {
@@ -104,15 +106,17 @@ fn hf_cache_dir(
             Err(_) => p,
         })
     };
-    path(hub_cache).unwrap_or_else(|| {
-        path(hf_home)
-            .unwrap_or_else(|| {
-                path(xdg_cache_home)
-                    .unwrap_or_else(|| home.join(".cache"))
-                    .join("huggingface")
-            })
-            .join("hub")
-    })
+    path(hub_cache)
+        .or_else(|| path(old_hub_cache))
+        .unwrap_or_else(|| {
+            path(hf_home)
+                .unwrap_or_else(|| {
+                    path(xdg_cache_home)
+                        .unwrap_or_else(|| home.join(".cache"))
+                        .join("huggingface")
+                })
+                .join("hub")
+        })
 }
 
 /// The language models in a HuggingFace cache, named `org/repo/file`.
@@ -879,14 +883,24 @@ mod tests {
     fn the_huggingface_cache_is_found_where_its_own_tools_put_it() {
         let home = Path::new("/home/u");
         let set = |v: &str| Some(std::ffi::OsString::from(v));
-        for (hub, hf_home, xdg, expected) in [
-            (None, None, None, "/home/u/.cache/huggingface/hub"),
-            (None, None, set("/x"), "/x/huggingface/hub"),
-            (None, set("~/hf"), set("/x"), "/home/u/hf/hub"),
-            (set("/cache"), set("/hf"), None, "/cache"),
-            (set(""), set(""), set(""), "/home/u/.cache/huggingface/hub"),
+        for (hub, old_hub, hf_home, xdg, expected) in [
+            (None, None, None, None, "/home/u/.cache/huggingface/hub"),
+            (None, None, None, set("/x"), "/x/huggingface/hub"),
+            (None, None, set("~/hf"), set("/x"), "/home/u/hf/hub"),
+            (None, set("/old"), set("/hf"), None, "/old"),
+            (set("/cache"), set("/old"), set("/hf"), None, "/cache"),
+            (
+                set(""),
+                set(""),
+                set(""),
+                set(""),
+                "/home/u/.cache/huggingface/hub",
+            ),
         ] {
-            assert_eq!(hf_cache_dir(home, hub, hf_home, xdg), Path::new(expected));
+            assert_eq!(
+                hf_cache_dir(home, hub, old_hub, hf_home, xdg),
+                Path::new(expected)
+            );
         }
     }
 
