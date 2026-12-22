@@ -157,7 +157,7 @@ enum Command {
         json: bool,
     },
 
-    /// Every local model, across LM Studio, Ollama, colibri and ~/.sift.
+    /// Every local model: LM Studio, Ollama, colibri, the HuggingFace cache and ~/.sift.
     Ls {
         /// Context length to size the KV cache for, in tokens.
         #[arg(long, default_value_t = DEFAULT_CONTEXT_TOKENS, value_parser = clap::value_parser!(u64).range(1..))]
@@ -499,6 +499,7 @@ fn cmd_fit(reference: &str, context_tokens: u64, json: bool) -> Result<()> {
 }
 
 fn cmd_route(src: &Source, context_tokens: u64, json: bool) -> Result<()> {
+    src.require_complete()?;
     let loaded = src.read_shape()?;
     let shape = loaded.shape;
     let facts = MachineFacts::collect();
@@ -1292,6 +1293,7 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
 }
 
 fn cmd_plan(src: &Source, hit_rate: f64, json: bool) -> Result<()> {
+    src.require_complete()?;
     let model_shape = src.read_shape()?.shape;
     // Everything that is not a routed expert is read on every token regardless of routing.
     // A dense model is all trunk: its ceiling is simpler, not absent, and refusing to

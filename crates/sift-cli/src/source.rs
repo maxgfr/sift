@@ -456,6 +456,33 @@ impl Source {
         }
     }
 
+    /// Refuse one part of a split model whose other parts were not found.
+    ///
+    /// [`Source::resolve`] reads a part together with its set when the set is there. What
+    /// is left is a fraction no engine can load, and an engine or a speed for it would be a
+    /// confident answer about a model that does not exist. `inspect` still reads it.
+    pub fn require_complete(&self) -> Result<()> {
+        let only = match self {
+            Source::Local(paths) => match paths.as_slice() {
+                [p] => p.to_string_lossy().into_owned(),
+                _ => return Ok(()),
+            },
+            Source::Remote { urls, .. } => match urls.as_slice() {
+                [u] => u.split(['?', '#']).next().unwrap_or(u).to_string(),
+                _ => return Ok(()),
+            },
+        };
+        match hub::shard_position(&only) {
+            Some((_, index, total)) if total > 1 => bail!(
+                "{} is part {index} of {total} of a split model, and the other parts were not \
+                 found with it.\n\
+                 For what this part alone holds:  sift inspect {only}",
+                self.label()
+            ),
+            _ => Ok(()),
+        }
+    }
+
     /// How to describe this source to a human.
     pub fn label(&self) -> String {
         match self {
@@ -952,5 +979,27 @@ mod tests {
         );
         // A trailing colon is dropped rather than sent to the hub as part of the name.
         assert_eq!(split_quant("org/repo:"), ("org/repo", None));
+    }
+
+    #[test]
+    fn one_part_of_an_incomplete_local_set_is_named_as_such() {
+        // `route` recommended an engine, and `plan` a speed, for a third of a model that
+        // cannot be loaded.
+        let d = tempfile::tempdir().unwrap();
+        let part = d.path().join("M-Q8_0-00002-of-00003.gguf");
+        std::fs::write(&part, b"x").unwrap();
+        let src = Source::resolve(part.to_str().unwrap(), None).unwrap();
+        let why = src.require_complete().unwrap_err().to_string();
+        assert!(why.contains("part 2 of 3"), "{why}");
+
+        for f in ["M-Q8_0-00001-of-00003.gguf", "M-Q8_0-00003-of-00003.gguf"] {
+            std::fs::write(d.path().join(f), b"x").unwrap();
+        }
+        let src = Source::resolve(part.to_str().unwrap(), None).unwrap();
+        assert!(src.require_complete().is_ok());
+        let whole = d.path().join("M.gguf");
+        std::fs::write(&whole, b"x").unwrap();
+        let src = Source::resolve(whole.to_str().unwrap(), None).unwrap();
+        assert!(src.require_complete().is_ok());
     }
 }
