@@ -26,6 +26,9 @@ pub const DEFAULT_PORT: u16 = 1234;
 ///
 /// `--fail`, so a web server that happens to be on the port and answers 404 is not taken
 /// for LM Studio.
+///
+/// The body is captured and dropped here. `-o /dev/null` is a write error (exit 23) on
+/// Windows, where a running server then looked absent.
 pub fn server_is_up(port: u16) -> bool {
     Command::new("curl")
         .args([
@@ -33,8 +36,6 @@ pub fn server_is_up(port: u16) -> bool {
             "--noproxy",
             "*",
             "--fail",
-            "-o",
-            "/dev/null",
             "--max-time",
             "2",
             &format!("http://127.0.0.1:{port}/v1/models"),

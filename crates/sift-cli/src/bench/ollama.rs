@@ -27,6 +27,9 @@ pub const DEFAULT_PORT: u16 = 11434;
 ///
 /// `--fail`, so a web server that happens to be on the port and answers 404 is not taken
 /// for Ollama.
+///
+/// The body is captured and dropped here. `-o /dev/null` is a write error (exit 23) on
+/// Windows, where a running server then looked absent.
 pub fn server_is_up(port: u16) -> bool {
     Command::new("curl")
         .args([
@@ -34,8 +37,6 @@ pub fn server_is_up(port: u16) -> bool {
             "--noproxy",
             "*",
             "--fail",
-            "-o",
-            "/dev/null",
             "--max-time",
             "2",
             &format!("http://127.0.0.1:{port}/api/tags"),
