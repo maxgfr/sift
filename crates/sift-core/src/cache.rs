@@ -268,6 +268,8 @@ fn secure_sidecar(dir: &Path, path: &Path) -> io::Result<()> {
     let new = dir.join(format!("{}.json", key(&url)));
     let body = path.with_extension("bin");
     if new != path && body.exists() {
+        // Before the rename: the listing [`secure_in`] walks may not hold the new name.
+        make_private(&body, 0o600)?;
         std::fs::rename(&body, new.with_extension("bin"))?;
     }
     // Replaced or gone: a sidecar that cannot be rewritten is not left with its secret.
@@ -541,6 +543,22 @@ mod tests {
         let missing = d.path().join("never-created");
         assert_eq!(stats_in(&missing).expect("stats"), Stats::default());
         assert_eq!(clear_in(&missing).expect("clear"), Stats::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_body_that_gets_a_new_name_is_private_whatever_the_folder_lists_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().expect("temp dir");
+        let url = "https://h.invalid/m.gguf?X-Sig=DEMO";
+        let sidecar = d.path().join("0123456789abcdef.json");
+        let body = d.path().join("0123456789abcdef.bin");
+        std::fs::write(&sidecar, serde_json::json!({"url": url}).to_string()).unwrap();
+        std::fs::write(&body, b"body").unwrap();
+        std::fs::set_permissions(&body, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        secure_sidecar(d.path(), &sidecar).expect("secured");
+        assert_eq!(mode(&d.path().join(format!("{}.bin", key(url)))), 0o600);
     }
 
     #[test]
