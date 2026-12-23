@@ -90,6 +90,13 @@ impl Candidate {
 /// available and says plainly what the user is accepting.
 const QUALITY_FLOOR_BPW: f64 = 3.0;
 
+/// Bits per weight from which more precision buys nothing a user can notice.
+///
+/// An 8-bit quantization answers like the 16-bit weights it was made from, and reads half
+/// the bytes per token. Past this point speed decides: BF16 at 13 tok/s was recommended
+/// over a Q8_0 at 24 of the same model.
+const NEAR_LOSSLESS_BPW: f64 = 8.0;
+
 impl Candidate {
     /// Whether this quantization is above the quality floor.
     ///
@@ -99,6 +106,12 @@ impl Candidate {
     fn meets_quality_floor(&self) -> bool {
         self.bits_per_weight
             .is_none_or(|bpw| bpw >= QUALITY_FLOOR_BPW)
+    }
+
+    /// Whether more bits than this would not show in the answers.
+    fn is_near_lossless(&self) -> bool {
+        self.bits_per_weight
+            .is_some_and(|bpw| bpw >= NEAR_LOSSLESS_BPW)
     }
 
     /// Ranking key for "which of these should you download".
@@ -112,8 +125,10 @@ impl Candidate {
     ///    enough, take the one that will not fall over once the KV cache grows.
     /// 3. **More bits.** Within one regime, precision is the tiebreak — and bits per
     ///    weight, not file size, because a dynamic quantization can be larger and no more
-    ///    precise.
-    fn rank(&self) -> (u8, u8, u64) {
+    ///    precise. Everything past [`NEAR_LOSSLESS_BPW`] counts the same.
+    /// 4. **Fewer bytes per token**, between two that are both near-lossless: the faster
+    ///    one, since nothing is lost for it.
+    fn rank(&self) -> (u8, u8, u64, std::cmp::Reverse<u64>) {
         let regime_rank = match self.regime {
             Regime::Fits => 1,
             Regime::Tight => 0,
@@ -121,8 +136,19 @@ impl Candidate {
         };
         // Scaled to an integer so the key stays Ord; a millibit of resolution is far finer
         // than the difference between any two real quantizations.
-        let bpw_rank = (self.bits_per_weight.unwrap_or(0.0) * 1000.0).max(0.0) as u64;
-        (self.meets_quality_floor() as u8, regime_rank, bpw_rank)
+        let bpw = self.bits_per_weight.unwrap_or(0.0).min(NEAR_LOSSLESS_BPW);
+        let bpw_rank = (bpw * 1000.0).max(0.0) as u64;
+        let bytes_per_token = if self.is_near_lossless() {
+            self.traffic.total()
+        } else {
+            0
+        };
+        (
+            self.meets_quality_floor() as u8,
+            regime_rank,
+            bpw_rank,
+            std::cmp::Reverse(bytes_per_token),
+        )
     }
 }
 
@@ -879,6 +905,40 @@ pub fn recommended(cands: &[Candidate]) -> Option<&Candidate> {
         .max_by_key(|c| c.rank())
 }
 
+/// Why `best` was recommended over the others that fit, in one line. `None` when there was
+/// no choice to make, or nothing known to explain it with.
+fn why(best: &Candidate, cands: &[Candidate]) -> Option<String> {
+    let bpw = best.bits_per_weight?;
+    let finer = cands
+        .iter()
+        .filter(|c| c.regime != Regime::Oversized)
+        .filter(|c| c.bits_per_weight.is_some_and(|b| b > bpw))
+        .max_by_key(|c| {
+            let bits = (c.bits_per_weight.unwrap_or(0.0) * 1000.0) as u64;
+            (c.regime == best.regime, bits)
+        });
+    let tok_s = |c: &Candidate| {
+        let decimals = usize::from(c.est_tok_s < 10.0);
+        format!("{:.decimals$}", c.est_tok_s)
+    };
+    let speed = format!("about {} tok/s", tok_s(best));
+    match finer {
+        Some(c) if best.regime == Regime::Fits && c.regime == Regime::Tight => Some(format!(
+            "{} is more precise but only just fits; this one leaves room, at {bpw:.2} bits per weight and {speed}",
+            shown(&c.label)
+        )),
+        Some(c) => Some(format!(
+            "no visible loss against {} at {bpw:.2} bits per weight, and faster: {speed} instead of {}",
+            shown(&c.label),
+            tok_s(c)
+        )),
+        None if cands.len() > 1 => Some(format!(
+            "the most precise that fits: {bpw:.2} bits per weight, {speed}"
+        )),
+        None => None,
+    }
+}
+
 /// The command that downloads a candidate, or `None` when a name in it cannot be pasted
 /// safely.
 ///
@@ -993,6 +1053,8 @@ pub fn report_json(answer: &Answer, machine: &Machine, context_tokens: u64) -> R
                 let command = download_command(repo, revision, c);
                 serde_json::json!({
                     "quant": c.label,
+                    // Null when there was no choice to explain.
+                    "why": why(c, cands),
                     "provisional": !missing.is_empty(),
                     "download_arg": c.download_arg,
                     // Null when a name in it cannot be written safely for a shell.
@@ -1139,6 +1201,9 @@ pub fn report(
                     shown(&c.label)
                 );
             }
+            if let Some(why) = why(c, cands) {
+                println!("    why        {why}");
+            }
             if let Some(e) = &rec.engine {
                 println!("    engine     {} — {}", e.name, rec.reason);
                 if !rec.installed {
@@ -1283,6 +1348,44 @@ mod tests {
             candidate("Q3_K_M", 14.0, Some(3.86), Regime::Fits),
         ];
         assert_eq!(pick(&cands).label, "Q6_K");
+    }
+
+    #[test]
+    fn past_eight_bits_the_faster_one_wins_and_says_why() {
+        let speed = |mut c: Candidate, tok_s| {
+            c.est_tok_s = tok_s;
+            c
+        };
+        let mut cands = vec![
+            speed(candidate("Q6_K", 3.3, Some(6.56), Regime::Fits), 31.0),
+            speed(candidate("Q8_0", 4.3, Some(8.51), Regime::Fits), 24.0),
+            speed(candidate("Q8_K_XL", 5.1, Some(10.05), Regime::Fits), 20.0),
+            speed(candidate("BF16", 8.0, Some(16.0), Regime::Fits), 13.0),
+        ];
+        let best = recommended(&cands).unwrap();
+        assert_eq!(best.label, "Q8_0");
+        assert_eq!(
+            why(best, &cands).unwrap(),
+            "no visible loss against BF16 at 8.51 bits per weight, and faster: about 24 tok/s instead of 13"
+        );
+
+        // The one that only just fits is not the choice either, for another reason.
+        cands.remove(2);
+        cands[2].regime = Regime::Tight;
+        let line = why(recommended(&cands).unwrap(), &cands).unwrap();
+        assert!(
+            line.starts_with("BF16 is more precise but only just fits"),
+            "{line}"
+        );
+
+        cands.pop();
+        let line = why(recommended(&cands).unwrap(), &cands).unwrap();
+        assert!(
+            line.starts_with("the most precise that fits: 8.51 bits"),
+            "{line}"
+        );
+        cands.truncate(1);
+        assert_eq!(why(&cands[0], &cands), None);
     }
 
     #[test]

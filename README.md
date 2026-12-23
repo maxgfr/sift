@@ -20,6 +20,7 @@ machine: Mac17,2, 16.0 GiB RAM, 10.7 GiB usable (estimate), 101 GB/s memory
   Q8_0            32.48 GB       no   8.51       3.600   disk-bound  moe
 
   recommended: UD-IQ2_M
+    why        the most precise that fits: 2.85 bits per weight, about 47 tok/s
     engine     LM Studio — it only just fits, so a longer context or another application can push it over
 
     warning    at 2.85 bits per weight this is below the 3.0-bit
@@ -42,6 +43,10 @@ names the least damaged file that does — `UD-IQ2_M` at 2.85 bits, not the smal
 from each file's own tensor directory* rather than looked up from its name — so it is right
 about a quant family invented this morning, and it distinguishes two files both labelled
 `Q4_K_M` that a dynamic quantization made genuinely different.
+
+Past 8 bits per weight more precision does not show in the answers, so the faster file wins:
+a `Q8_0` at 24 tok/s is recommended over the `BF16` of the same model at 13. The `why` line
+under the recommendation says which rule decided.
 
 `tight` means between 80% and 100% of usable memory; past 100% a row is `no`, never
 `tight`.
@@ -348,7 +353,7 @@ Early, and honest about it.
   implementation per OS behind one seam, so nothing outside `sift_core::platform` carries a
   `cfg`, and all four run the full test suite in CI. In a container, the cgroup memory
   limit is what `fits` is measured against, not the host's RAM.
-- 331 tests on macOS and 343 on Linux, where the Linux platform tests run too; Windows runs
+- 332 tests on macOS and 344 on Linux, where the Linux platform tests run too; Windows runs
   its own platform tests in CI. Clippy clean on all four, and the declared Rust 1.85 is
   checked in CI.
 
