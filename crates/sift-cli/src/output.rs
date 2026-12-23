@@ -77,6 +77,7 @@ fn quote(arg: &str, windows: bool) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     const HOSTILE: [&str; 12] = [
         "café test; echo DEMO.gguf",
         "$(echo DEMO).gguf",
