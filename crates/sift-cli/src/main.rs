@@ -9,8 +9,30 @@ use std::path::PathBuf;
 mod bench;
 mod fit;
 mod ls;
+mod output;
 mod source;
-use source::Source;
+use output::shown;
+use source::{pasteable, Source};
+
+/// Exit status of an answer that is not the whole of it: some of what was asked about could
+/// not be read. What could be is printed, with the rest named.
+const PARTIAL: i32 = 3;
+
+/// Whether a command had everything it needed for its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Complete,
+    Partial,
+}
+
+impl Outcome {
+    fn of(complete: bool) -> Self {
+        match complete {
+            true => Outcome::Complete,
+            false => Outcome::Partial,
+        }
+    }
+}
 
 /// A warning to print when the machine is short of memory right now, if it is.
 ///
@@ -88,7 +110,9 @@ fn usable_ram(facts: &MachineFacts) -> u64 {
                   HuggingFace without downloading it, and tells you which quantization \
                   fits and roughly how many tokens per second to expect.\n\n\
                   There is no bundled model list, so a model uploaded ten minutes ago \
-                  works exactly like one from last year."
+                  works exactly like one from last year.",
+    after_help = "Exit codes: 0 the whole answer, 1 no answer, 2 arguments not understood, \
+                  3 an answer with something in it that could not be read."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -285,42 +309,88 @@ fn exit_quietly_on_a_closed_pipe() {
 
 fn main() {
     exit_quietly_on_a_closed_pipe();
-    let command = Cli::parse().command;
+    let command = match Cli::try_parse() {
+        Ok(cli) => cli.command,
+        Err(e) => refuse_arguments(&e),
+    };
     let json = command.json();
-    if let Err(e) = run(command) {
-        // Under --json stdout stays one parseable document even on failure, so a script
-        // reading it gets an error object instead of nothing.
-        if json {
-            println!("{}", serde_json::json!({ "error": format!("{e:#}") }));
+    match run(command) {
+        Ok(Outcome::Complete) => {}
+        Ok(Outcome::Partial) => std::process::exit(PARTIAL),
+        Err(e) => {
+            if json {
+                print_json_error(&format!("{e:#}"));
+            }
+            eprintln!("Error: {}", presentable(&format!("{e:?}")));
+            std::process::exit(1);
         }
-        eprintln!("Error: {e:?}");
-        std::process::exit(1);
     }
 }
 
-fn run(command: Command) -> Result<()> {
+/// An error as it may be shown: no secret of a URL, and nothing a terminal would act on but
+/// its own line breaks.
+fn presentable(message: &str) -> String {
+    let message = sift_core::http::redact(message);
+    let lines: Vec<_> = message.split('\n').map(shown).collect();
+    lines.join("\n")
+}
+
+/// Under `--json` stdout stays one parseable document even on failure, so a script reading
+/// it gets an error object instead of nothing.
+fn print_json_error(message: &str) {
+    let error = sift_core::http::redact(message);
+    println!("{}", serde_json::json!({ "error": error }));
+}
+
+/// End on arguments the parser did not take, or on `--help` and `--version`.
+///
+/// No command was parsed, so whether JSON was asked for is read off the arguments.
+fn refuse_arguments(e: &clap::Error) -> ! {
+    if !e.use_stderr() {
+        e.exit();
+    }
+    let text = e.render().to_string();
+    let json = std::env::args_os()
+        .skip(1)
+        .take_while(|a| a != "--")
+        .any(|a| a == "--json");
+    if json {
+        // The first paragraph is what is wrong; the rest is how to call the command.
+        let what = text.split("\n\nUsage:").next().unwrap_or(&text);
+        print_json_error(what.trim_start_matches("error: ").trim());
+    }
+    let safe = presentable(&text);
+    if safe == text {
+        // As the parser prints it, in colour where there is one.
+        e.exit();
+    }
+    eprint!("{safe}");
+    std::process::exit(e.exit_code());
+}
+
+fn run(command: Command) -> Result<Outcome> {
     match command {
-        Command::Doctor { disk_sample, json } => cmd_doctor(disk_sample, json),
+        Command::Doctor { disk_sample, json } => return cmd_doctor(disk_sample, json),
         Command::Inspect {
             model,
             quant,
             tensors,
             json,
-        } => cmd_inspect(&Source::resolve(&model, quant.as_deref())?, tensors, json),
+        } => cmd_inspect(&Source::resolve(&model, quant.as_deref())?, tensors, json)?,
         Command::Plan {
             model,
             quant,
             hit_rate,
             json,
-        } => cmd_plan(&Source::resolve(&model, quant.as_deref())?, hit_rate, json),
-        Command::Fit { repo, ctx, json } => cmd_fit(&repo, ctx, json),
+        } => cmd_plan(&Source::resolve(&model, quant.as_deref())?, hit_rate, json)?,
+        Command::Fit { repo, ctx, json } => return cmd_fit(&repo, ctx, json),
         Command::Route {
             model,
             quant,
             ctx,
             json,
-        } => cmd_route(&Source::resolve(&model, quant.as_deref())?, ctx, json),
-        Command::Ls { ctx, json } => cmd_ls(ctx, json),
+        } => cmd_route(&Source::resolve(&model, quant.as_deref())?, ctx, json)?,
+        Command::Ls { ctx, json } => return cmd_ls(ctx, json),
         Command::Bench {
             engine,
             model,
@@ -339,10 +409,11 @@ fn run(command: Command) -> Result<()> {
             lms_port,
             ollama_port,
             json,
-        ),
-        Command::Engines { json } => cmd_engines(json),
-        Command::Cache { clear, json } => cmd_cache(clear, json),
+        )?,
+        Command::Engines { json } => cmd_engines(json)?,
+        Command::Cache { clear, json } => cmd_cache(clear, json)?,
     }
+    Ok(Outcome::Complete)
 }
 
 /// Report what the header cache holds, and empty it on request.
@@ -400,7 +471,7 @@ fn cmd_cache(clear: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_fit(reference: &str, context_tokens: u64, json: bool) -> Result<()> {
+fn cmd_fit(reference: &str, context_tokens: u64, json: bool) -> Result<Outcome> {
     // `fit repo:QUANT` asks about one quantization. The suffix is stripped here rather than
     // reaching the hub: it used to be sent as part of the repo name, and HuggingFace answers
     // a 401 for a repo that does not exist, so a valid request read as an auth failure. A
@@ -429,15 +500,18 @@ fn cmd_fit(reference: &str, context_tokens: u64, json: bool) -> Result<()> {
         // sending its path to the hub as a repo name produced a 401.
         source::RepoRef::Path(p) => anyhow::bail!(
             "{} is a local file; `fit` compares the quantizations a HuggingFace repo offers.\n\
-             For a file you have:  sift inspect {0}   or   sift route {0}",
-            p.display()
+             For a file you have:  sift inspect {1}   or   sift route {1}",
+            shown(&p.to_string_lossy()),
+            pasteable(&p.to_string_lossy())
         ),
         source::RepoRef::Url(u) => anyhow::bail!(
-            "{u} is not a HuggingFace repo; `fit` compares the quantizations a repo offers.\n\
-             For one file:  sift inspect {u}   or   sift route {u}"
+            "{} is not a HuggingFace repo; `fit` compares the quantizations a repo offers.\n\
+             For one file:  sift inspect {1}   or   sift route {1}",
+            sift_core::http::redact_url(u),
+            pasteable(u)
         ),
     };
-    let repo = target.repo;
+    let (repo, revision) = (target.repo, target.revision);
 
     let facts = MachineFacts::collect();
     let usable = usable_ram(&facts);
@@ -463,7 +537,16 @@ fn cmd_fit(reference: &str, context_tokens: u64, json: bool) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("the bandwidth probe panicked"))?
         .context("measuring memory bandwidth")?;
-    let swept = fit::read(listed?)?;
+    let fit::Sweep {
+        read,
+        skipped,
+        missing,
+    } = fit::read(listed?);
+    for (what, absent) in [("skipped", &skipped), ("could not read", &missing)] {
+        for a in absent {
+            eprintln!("  {what} {}: {}", shown(&a.path), shown(&a.reason));
+        }
+    }
     if !json {
         println!(
             "machine: {}, {:.1} GiB RAM, {:.1} GiB usable{}, {:.0} GB/s memory",
@@ -485,16 +568,28 @@ fn cmd_fit(reference: &str, context_tokens: u64, json: bool) -> Result<()> {
             println!("  {w}");
         }
     }
-    let cands = fit::score(swept, mem.gb_per_sec * 1e9, usable, context_tokens);
+    let cands = fit::score(read, mem.gb_per_sec * 1e9, usable, context_tokens);
     // The same answer, and the same exit code, whether or not --json was asked for.
     if cands.is_empty() {
-        anyhow::bail!("no readable weight files in `{repo}`");
+        let reasons: Vec<String> = missing
+            .iter()
+            .chain(&skipped)
+            .map(|a| format!("\n  {}: {}", shown(&a.path), shown(&a.reason)))
+            .collect();
+        anyhow::bail!("no readable weight files in `{repo}`{}", reasons.concat());
     }
     // Narrow after the sweep, not before it: the hub listing is what knows which labels
     // exist, so an unmatched suffix can be answered with the ones that do.
     let cands = match quant {
         Some(q) => fit::narrow(cands, q)?,
         None => cands,
+    };
+    let answer = fit::Answer {
+        repo,
+        revision,
+        cands: &cands,
+        skipped: &skipped,
+        missing: &missing,
     };
     if json {
         let machine = fit::Machine {
@@ -503,14 +598,17 @@ fn cmd_fit(reference: &str, context_tokens: u64, json: bool) -> Result<()> {
             installed: &installed,
             memory_gb_per_sec: mem.gb_per_sec,
         };
-        return fit::report_json(repo, &cands, &machine, context_tokens);
+        fit::report_json(&answer, &machine, context_tokens)?;
+    } else {
+        fit::report(&answer, usable, &installed, context_tokens)?;
     }
-    fit::report(repo, &cands, usable, &installed, context_tokens)
+    Ok(Outcome::of(missing.is_empty()))
 }
 
 fn cmd_route(src: &Source, context_tokens: u64, json: bool) -> Result<()> {
     src.require_complete()?;
     let loaded = src.read_shape()?;
+    loaded.require_whole(&src.label())?;
     let shape = loaded.shape;
     let facts = MachineFacts::collect();
     let usable = usable_ram(&facts);
@@ -519,7 +617,11 @@ fn cmd_route(src: &Source, context_tokens: u64, json: bool) -> Result<()> {
     // Route on the actual format. mlx-lm reads safetensors and llama.cpp does not, so
     // assuming GGUF here would recommend an engine that cannot open the file.
     let format = loaded.format;
-    let size = shape.total_tensor_bytes();
+    // Tensors this build cannot size still have to fit: the files' own length counts them.
+    let size = match loaded.file_bytes {
+        Some(n) if shape.dropped_tensors > 0 => n,
+        _ => shape.total_tensor_bytes(),
+    };
     // Route on weights plus the KV cache, as `fit` does. Routing on the file alone sent a
     // model to an in-memory engine that `fit` had just said does not fit at this context.
     let kv = model::infer_kv_shape(&shape).map(|k| k.bytes_at(context_tokens, model::KV_F16_BYTES));
@@ -571,7 +673,7 @@ fn cmd_route(src: &Source, context_tokens: u64, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("{}", src.label());
+    println!("{}", shown(&src.label()));
     println!("  size             {:.2} GiB", sift_core::gib(size));
     match kv {
         Some(kv) => println!(
@@ -616,19 +718,19 @@ fn cmd_route(src: &Source, context_tokens: u64, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_ls(context_tokens: u64, json: bool) -> Result<()> {
+fn cmd_ls(context_tokens: u64, json: bool) -> Result<Outcome> {
     let facts = MachineFacts::collect();
     let usable = usable_ram(&facts);
     let mem = doctor::measure_read_bandwidth(doctor::BANDWIDTH_BUF_BYTES, 3)
         .context("measuring memory bandwidth")?;
 
-    let models = ls::discover();
+    let ls::Found { models, unread } = ls::discover();
     let rows = ls::evaluate(models, mem.gb_per_sec * 1e9, usable, context_tokens);
-    ls::report(&rows, context_tokens, json)?;
+    ls::report(&rows, &unread, context_tokens, json)?;
     if let Some(w) = pressure_warning(&facts) {
         eprintln!("\n  {w}");
     }
-    Ok(())
+    Ok(Outcome::of(ls::is_complete(&rows, &unread)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -797,7 +899,7 @@ fn cmd_engines(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_doctor(disk_sample: Option<PathBuf>, json: bool) -> Result<()> {
+fn cmd_doctor(disk_sample: Option<PathBuf>, json: bool) -> Result<Outcome> {
     // Refused before anything is measured: a missing file used to print twelve "skipped"
     // lines after the memory probes and exit 0.
     if let Some(path) = disk_sample.as_ref().filter(|p| !p.is_file()) {
@@ -814,6 +916,7 @@ fn cmd_doctor(disk_sample: Option<PathBuf>, json: bool) -> Result<()> {
         .context("measuring memory bandwidth")?;
 
     let mut disk = Vec::new();
+    let mut disk_errors = Vec::new();
     if let Some(path) = &disk_sample {
         // Every configuration must move the same volume, or the small-block rows spend
         // most of their timed region on thread startup and report absurd throughput.
@@ -826,12 +929,20 @@ fn cmd_doctor(disk_sample: Option<PathBuf>, json: bool) -> Result<()> {
                 let reads = (BYTES_PER_THREAD / block).max(8);
                 match doctor::measure_random_read(path, block, threads, reads) {
                     Ok(s) => disk.push(s),
-                    Err(e) => eprintln!("  skipped {block}B x{threads}: {e}"),
+                    Err(e) => {
+                        eprintln!("  skipped {block}B x{threads}: {e}");
+                        disk_errors.push(serde_json::json!({
+                            "block_bytes": block,
+                            "threads": threads,
+                            "reason": e.to_string(),
+                        }));
+                    }
                 }
             }
         }
     }
 
+    let outcome = Outcome::of(disk_errors.is_empty());
     if json {
         let out = serde_json::json!({
             "machine": {
@@ -851,9 +962,11 @@ fn cmd_doctor(disk_sample: Option<PathBuf>, json: bool) -> Result<()> {
             "memory_copy": mem,
             "memory_read": read,
             "disk": disk,
+            // Reads that failed, so an empty `disk` is not taken for one nobody asked for.
+            "disk_errors": disk_errors,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(());
+        return Ok(outcome);
     }
 
     println!("machine");
@@ -964,7 +1077,9 @@ fn cmd_doctor(disk_sample: Option<PathBuf>, json: bool) -> Result<()> {
         );
     }
 
-    if disk.is_empty() {
+    if disk.is_empty() && outcome == Outcome::Partial {
+        println!("\ndisk: not measured, no read of the sample worked");
+    } else if disk.is_empty() {
         println!("\ndisk: not measured (pass --disk-sample <file>)");
         println!("  Use a file this machine has NOT read recently. Uncached reads stop new");
         println!("  caching but cannot evict resident pages, so a warm file reports RAM.");
@@ -1036,7 +1151,7 @@ fn cmd_doctor(disk_sample: Option<PathBuf>, json: bool) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(outcome)
 }
 
 fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
@@ -1047,6 +1162,7 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
         fetched,
         format,
         gguf,
+        problem,
         ..
     } = src.read_shape()?;
 
@@ -1085,6 +1201,9 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "model": src.label(),
+                // Why this is not a whole model that an engine could load, when it is not.
+                // `route` and `plan` refuse it.
+                "problem": problem,
                 "format": format,
                 "gguf_version": gguf.as_ref().map(|g| g.version),
                 // Set when this file is one part of a split model, so everything below
@@ -1118,7 +1237,7 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("{}", src.label());
+    println!("{}", shown(&src.label()));
     // Only when the other parts were not found: a shard read with its set is the model.
     if let Some((index, count)) = gguf
         .as_ref()
@@ -1130,6 +1249,8 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
              {:>19}only. `sift fit` on the repo sums every part of a split model.",
             ""
         );
+    } else if let Some(why) = &problem {
+        println!("  warning          not a whole model: {why}");
     }
     if let Some(g) = &gguf {
         println!("  gguf version     {}", g.version);
@@ -1144,7 +1265,7 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
     }
     println!(
         "  architecture     {}",
-        shape.architecture().unwrap_or("unknown")
+        shown(shape.architecture().unwrap_or("unknown"))
     );
     println!("  tensors          {}", shape.tensors().len());
     if shape.dropped_tensors > 0 {
@@ -1295,7 +1416,12 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
     if list_tensors {
         println!("\ntensors");
         for t in shape.tensors() {
-            println!("  {:<52} {:>14?}  {:>12}", t.name, t.dims, t.size_bytes);
+            println!(
+                "  {:<52} {:>14?}  {:>12}",
+                shown(&t.name),
+                t.dims,
+                t.size_bytes
+            );
         }
     }
 
@@ -1304,7 +1430,9 @@ fn cmd_inspect(src: &Source, list_tensors: bool, json: bool) -> Result<()> {
 
 fn cmd_plan(src: &Source, hit_rate: f64, json: bool) -> Result<()> {
     src.require_complete()?;
-    let model_shape = src.read_shape()?.shape;
+    let loaded = src.read_shape()?;
+    loaded.require_whole(&src.label())?;
+    let model_shape = loaded.shape;
     // Everything that is not a routed expert is read on every token regardless of routing.
     // A dense model is all trunk: its ceiling is simpler, not absent, and refusing to
     // print it sent people to work it out by hand.
@@ -1344,7 +1472,7 @@ fn cmd_plan(src: &Source, hit_rate: f64, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("{}", src.label());
+    println!("{}", shown(&src.label()));
     println!("\nper-token weight traffic");
     match &moe {
         Some(shape) => {

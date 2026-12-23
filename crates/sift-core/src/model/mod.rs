@@ -23,6 +23,66 @@ pub use kv::{KvLayer, KvShape, LayerKind, KV_F16_BYTES};
 pub use remote::{hf_url, hf_url_at, RemoteFile};
 pub use safetensors::{Safetensors, SafetensorsError};
 
+/// Why the tensors a header declares cannot be what its file holds, if they cannot.
+///
+/// Each span is a tensor's name, first byte and end within the `held` bytes of weights. A
+/// header is all there is of a download that stopped early, and it still describes the
+/// whole model; and no format lets two tensors share bytes.
+fn span_defect(mut spans: Vec<(&str, u64, u64)>, held: u64) -> Option<String> {
+    spans.sort_by_key(|&(_, start, end)| (start, end));
+    let mut before = ("", 0);
+    for (name, start, end) in spans {
+        if end > held {
+            return Some(format!(
+                "tensor `{name}` ends at byte {end} of the weights and the file holds {held}: \
+                 it is cut short, or still downloading"
+            ));
+        }
+        if start < before.1 {
+            return Some(format!("tensors `{}` and `{name}` overlap", before.0));
+        }
+        before = (name, end);
+    }
+    None
+}
+
+/// Why these GGUF files, in order, are not one whole model, if they are not.
+///
+/// Read from the headers: a renamed shard has lost the `-00001-of-00002` that says so, and
+/// `split.no`, `split.count` and `split.tensors.count` are written into every part.
+pub fn split_defect(parts: &[Gguf]) -> Option<String> {
+    let stated = |g: &Gguf, k: &str| g.metadata.get(k).and_then(Value::as_u64);
+    for (i, g) in parts.iter().enumerate() {
+        let count = stated(g, "split.count").unwrap_or(0);
+        if count <= 1 {
+            continue;
+        }
+        let part = stated(g, "split.no").unwrap_or(0).saturating_add(1);
+        if count != parts.len() as u64 {
+            return Some(format!(
+                "its header says it is part {part} of {count} of a split model, and the other \
+                 parts were not found with it"
+            ));
+        }
+        if part != i as u64 + 1 {
+            return Some(format!(
+                "its part {} says it is part {part} of {count}: the parts are mixed up",
+                i + 1
+            ));
+        }
+    }
+    let held: u64 = parts.iter().map(|g| g.tensors.len() as u64).sum();
+    // A merged file keeps the count it was split with, and it means nothing there.
+    let whole = parts
+        .iter()
+        .filter(|g| stated(g, "split.count") > Some(1))
+        .find_map(|g| stated(g, "split.tensors.count"))
+        .filter(|&n| n != held)?;
+    Some(format!(
+        "its parts hold {held} of the {whole} tensors of the model"
+    ))
+}
+
 /// One model's shape, whether it ships as a single file or several.
 ///
 /// The largest models ship split — `Model-Q4_K_M-00001-of-00003.gguf` and friends — and
@@ -172,6 +232,20 @@ impl ModelShape {
         }
         let declared = self.facts.block_count.unwrap_or(0);
         (layers.len() as u64) < declared.div_ceil(2)
+    }
+
+    /// Why there is nothing here to size, if there is nothing.
+    ///
+    /// Zero bytes fit any machine, so a model without a sized tensor would be recommended
+    /// everywhere. One part of a split model may hold none; the whole model may not.
+    pub fn empty_defect(&self) -> Option<String> {
+        match (self.total_tensor_bytes(), self.dropped_tensors) {
+            (0, 0) => Some("it holds no weights".to_string()),
+            (0, n) => Some(format!(
+                "none of its {n} tensors is of a type this build can size"
+            )),
+            _ => None,
+        }
     }
 
     /// Look a tensor up by exact name, across every shard.

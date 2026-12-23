@@ -89,6 +89,7 @@ impl Fetch for CurlFetch {
         end: u64,
         validator: Option<&str>,
     ) -> io::Result<Fetched> {
+        let shown = crate::http::redact_url(url);
         let range = format!("{start}-{end}");
         let mut args = vec!["-L", "--max-time", "60", "-D", "-", "-r", &range];
         // No `--fail`: 304 is the answer a validator hopes for and 416 means "past the
@@ -117,7 +118,7 @@ impl Fetch for CurlFetch {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(io::Error::other(format!(
-                    "fetching {url}: the server sent more than the {} bytes asked for, so it \
+                    "fetching {shown}: the server sent more than the {} bytes asked for, so it \
                      is ignoring the Range header; refusing to download the whole file",
                     end - start + 1
                 )));
@@ -130,11 +131,11 @@ impl Fetch for CurlFetch {
         let status = child.wait()?;
         if !status.success() {
             return Err(io::Error::other(format!(
-                "fetching {url}: {}",
+                "fetching {shown}: {}",
                 if stderr.trim().is_empty() {
                     "curl failed".to_string()
                 } else {
-                    stderr.trim().to_string()
+                    crate::http::redact(stderr.trim())
                 }
             )));
         }
@@ -145,7 +146,7 @@ impl Fetch for CurlFetch {
                 .map(|h| format!(": {h}"))
                 .unwrap_or_default();
             return Err(io::Error::other(format!(
-                "fetching {url}: HTTP {}{hint}",
+                "fetching {shown}: HTTP {}{hint}",
                 response.status
             )));
         }
@@ -243,6 +244,11 @@ impl RemoteFile {
         &self.url
     }
 
+    /// The URL as messages name it, without its signature or credentials.
+    fn shown(&self) -> String {
+        crate::http::redact_url(&self.url)
+    }
+
     /// Record what was read in the header cache.
     ///
     /// Called by the reader once it has parsed the bytes successfully, never before. A
@@ -273,7 +279,7 @@ impl RemoteFile {
                 "refusing to fetch {want} bytes of {}: a model header should not need more \
                  than {MAX_FETCH}. The file may not be what its name says, or may be \
                  truncated.",
-                self.url
+                self.shown()
             )));
         }
         if self.buf.is_empty() {
@@ -308,7 +314,7 @@ impl RemoteFile {
                     return Err(io::Error::other(format!(
                         "fetching {}: the server answered 304 Not Modified to a request that \
                          carried no validator",
-                        self.url
+                        self.shown()
                     )))
                 }
             };
@@ -358,14 +364,14 @@ impl RemoteFile {
                 if res.range_start.is_some_and(|s| s != start) {
                     return Err(io::Error::other(format!(
                         "fetching {}: asked for bytes from {start}, got a range starting at {}",
-                        self.url,
+                        self.shown(),
                         res.range_start.unwrap_or(0)
                     )));
                 }
                 if res.body.len() as u64 > asked {
                     return Err(io::Error::other(format!(
                         "fetching {}: the server sent {} bytes for a {asked}-byte range",
-                        self.url,
+                        self.shown(),
                         res.body.len()
                     )));
                 }
@@ -374,7 +380,7 @@ impl RemoteFile {
                 if res.body.is_empty() && res.total.is_none_or(|t| start < t) {
                     return Err(io::Error::other(format!(
                         "fetching {}: an empty range response before the end of the file",
-                        self.url
+                        self.shown()
                     )));
                 }
                 self.fetched += res.body.len() as u64;
@@ -392,7 +398,7 @@ impl RemoteFile {
                 if res.body.len() as u64 > end + 1 {
                     return Err(io::Error::other(format!(
                         "fetching {}: the server ignored the Range header and sent {} bytes",
-                        self.url,
+                        self.shown(),
                         res.body.len()
                     )));
                 }
@@ -409,7 +415,7 @@ impl RemoteFile {
             other => {
                 return Err(io::Error::other(format!(
                     "fetching {}: unexpected HTTP {other} to a range request",
-                    self.url
+                    self.shown()
                 )))
             }
         }
@@ -461,7 +467,7 @@ impl Seek for RemoteFile {
                         self.total.ok_or_else(|| {
                             io::Error::other(format!(
                                 "{} did not report a size, so SeekFrom::End is unavailable",
-                                self.url
+                                self.shown()
                             ))
                         })?
                     }

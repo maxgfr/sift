@@ -467,6 +467,22 @@ impl Gguf {
         (count > 1 && no < count).then_some((no + 1, count))
     }
 
+    /// Why a file of `file_len` bytes cannot hold what this header declares, if it cannot.
+    ///
+    /// A tensor of a type this build cannot size is checked on its offset alone.
+    pub fn defect(&self, file_len: u64) -> Option<String> {
+        let spans = self
+            .tensors
+            .iter()
+            .map(|t| {
+                let size = t.size_bytes().unwrap_or(0);
+                let end = t.rel_offset.saturating_add(size);
+                (t.name.as_str(), t.rel_offset, end)
+            })
+            .collect();
+        super::span_defect(spans, file_len.saturating_sub(self.data_offset))
+    }
+
     /// Total payload bytes across all tensors whose size we can compute.
     pub fn total_tensor_bytes(&self) -> u64 {
         self.tensors
@@ -579,6 +595,24 @@ mod tests {
         assert_eq!(g.tensors[0].size_bytes(), Some(884_736 * 128));
         let moe = crate::model::infer_moe_shape(&g.shape()).expect("moe");
         assert_eq!(moe.experts_per_layer, 128);
+    }
+
+    #[test]
+    fn a_file_shorter_than_its_header_says_is_named_as_cut_short() {
+        let g = Gguf::parse(Cursor::new(synth())).expect("parse");
+        let whole = g.data_offset + 884_736 * 128;
+        assert_eq!(g.defect(whole), None);
+        let why = g.defect(whole - 1).expect("one byte short");
+        assert!(why.contains("cut short"), "{why}");
+        assert!(g.defect(0).is_some(), "and a header alone is not a model");
+
+        let mut twice = g.clone();
+        twice.tensors.push(TensorInfo {
+            name: "copy".into(),
+            ..g.tensors[0].clone()
+        });
+        let why = twice.defect(whole).expect("the same bytes counted twice");
+        assert!(why.contains("overlap"), "{why}");
     }
 
     #[test]
@@ -771,6 +805,29 @@ mod tests {
 
         let whole = Gguf::parse(Cursor::new(synth())).expect("parse");
         assert_eq!(whole.split(), None);
+
+        // What the header says decides, whatever the files are called.
+        use crate::model::split_defect;
+        let part = |no, count, tensors| {
+            let keys = [
+                ("split.no", u16_value(no)),
+                ("split.count", u16_value(count)),
+                ("split.tensors.count", u16_value(tensors)),
+            ];
+            Gguf::parse(Cursor::new(with_kv(&keys))).expect("parse")
+        };
+        assert_eq!(split_defect(&[whole]), None);
+        assert_eq!(split_defect(&[part(0, 1, 0)]), None, "a split into one");
+        assert_eq!(split_defect(&[part(0, 2, 0), part(1, 2, 0)]), None);
+        for (parts, says) in [
+            (vec![part(0, 2, 0)], "part 1 of 2"),
+            (vec![part(1, 2, 0), part(0, 2, 0)], "mixed up"),
+            (vec![part(0, 2, 0), part(0, 2, 0)], "mixed up"),
+            (vec![part(0, 2, 7), part(1, 2, 7)], "0 of the 7 tensors"),
+        ] {
+            let why = split_defect(&parts).expect(says);
+            assert!(why.contains(says), "{why}");
+        }
     }
 
     #[test]

@@ -15,7 +15,14 @@
 //! That matters more here than for most caches: the tool's whole claim is that it reads the
 //! **real header of the real file**, so a cache that could serve a stale one would undercut
 //! the reason to use it at all.
+//!
+//! # What is not kept
+//!
+//! A signed URL is a password to its file. The sidecar names the URL without its query and
+//! credentials ([`redact_url`]), and only the user can read the files. Versions up to 0.8
+//! wrote the whole URL, readable by everyone: [`Cache::user`] rewrites what they left.
 
+use crate::http::redact_url;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,7 +64,16 @@ fn dir_from(no_cache: Option<OsString>, home: Option<OsString>) -> Option<PathBu
 /// releases — a cache keyed on it would silently miss everything after a toolchain upgrade.
 /// A collision cannot serve the wrong file: [`Cache::load`] checks the URL recorded beside
 /// the body, and the ETag decides whether the bytes are current.
+///
+/// The query is hashed, since `?file=a` and `?file=b` are two files. Credentials are left
+/// out: they do not name a file, and a short password could be guessed back from its hash.
 fn key(url: &str) -> String {
+    let bare = url.split_once("://").and_then(|(scheme, rest)| {
+        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        let at = authority.rfind('@')?;
+        Some(format!("{scheme}://{}", &rest[at + 1..]))
+    });
+    let url = bare.as_deref().unwrap_or(url);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in url.as_bytes() {
         h ^= *b as u64;
@@ -78,8 +94,16 @@ pub struct Cache {
 
 impl Cache {
     /// The user's cache, unless switched off or `HOME` is unset.
+    ///
+    /// The first call cleans up after older versions. A failure there is not reported here
+    /// but by [`stats`]: the entry is a miss, and the next [`Self::store`] replaces it.
     pub fn user() -> Option<Self> {
-        dir().map(Self::at)
+        static SECURED: std::sync::Once = std::sync::Once::new();
+        let dir = dir()?;
+        SECURED.call_once(|| {
+            let _ = secure_in(&dir);
+        });
+        Some(Self::at(dir))
     }
 
     /// A cache rooted at `dir`.
@@ -105,7 +129,7 @@ impl Cache {
         let (body_path, meta_path) = self.paths(url);
         let meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&meta_path).ok()?).ok()?;
-        if meta["url"].as_str() != Some(url) {
+        if meta["url"].as_str() != Some(redact_url(url).as_str()) {
             return None;
         }
         let etag = meta["etag"].as_str()?.to_string();
@@ -130,7 +154,7 @@ impl Cache {
     pub fn store(&self, url: &str, body: &[u8], total: Option<u64>, etag: Option<&str>) {
         let Some(etag) = etag else { return };
         let (body_path, meta_path) = self.paths(url);
-        if std::fs::create_dir_all(&self.dir).is_err() {
+        if create_private_dir(&self.dir).is_err() {
             return;
         }
 
@@ -141,7 +165,7 @@ impl Cache {
             return;
         }
         let meta = serde_json::json!({
-            "url": url,
+            "url": redact_url(url),
             "etag": etag,
             "len": body.len() as u64,
             "total": total,
@@ -159,10 +183,106 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&tmp)
+        .and_then(|mut f| io::Write::write_all(&mut f, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// Create `dir`, or take an existing one, for the user alone.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    make_private(dir, 0o700)
+}
+
+/// Take away what others may do with `path`. On Windows a profile is private already.
+fn make_private(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+/// Whether `path` is named as this cache names its files: a [`key`], then an extension.
+fn is_ours(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split_once('.'))
+        .is_some_and(|(k, _)| k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Bring a cache written by an older version up to what this one writes: no secret in a
+/// sidecar, and no file another user can read.
+///
+/// An entry whose URL held a secret is kept under its new sidecar, so its header is still
+/// not fetched again. A sidecar that is not JSON can serve nothing and may hold anything,
+/// so it goes, as does a temporary file an interrupted run left behind.
+fn secure_in(dir: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    make_private(dir, 0o700)?;
+    let mut result = Ok(());
+    for path in entries.flatten().map(|e| e.path()).filter(|p| is_ours(p)) {
+        let secured = match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => secure_sidecar(dir, &path),
+            Some("tmp") if is_abandoned(&path) => std::fs::remove_file(&path),
+            _ => make_private(&path, 0o600),
+        };
+        match secured {
+            // Another run got there first.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => result = Err(e),
+            Ok(()) => {}
+        }
+    }
+    result
+}
+
+/// [`secure_in`] for one sidecar.
+fn secure_sidecar(dir: &Path, path: &Path) -> io::Result<()> {
+    let Ok(mut meta) = serde_json::from_slice::<serde_json::Value>(&std::fs::read(path)?) else {
+        return std::fs::remove_file(path);
+    };
+    let url = meta["url"].as_str().unwrap_or_default().to_string();
+    let shown = redact_url(&url);
+    if shown == url {
+        return make_private(path, 0o600);
+    }
+    meta["url"] = shown.into();
+    let new = dir.join(format!("{}.json", key(&url)));
+    let body = path.with_extension("bin");
+    if new != path && body.exists() {
+        std::fs::rename(&body, new.with_extension("bin"))?;
+    }
+    // Replaced or gone: a sidecar that cannot be rewritten is not left with its secret.
+    let written = write_atomically(&new, meta.to_string().as_bytes());
+    if new != path || written.is_err() {
+        std::fs::remove_file(path)?;
+    }
+    written
+}
+
+/// Whether a temporary file is too old for the write it belonged to to be running still.
+fn is_abandoned(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600))
 }
 
 /// What the cache is holding right now.
@@ -180,7 +300,10 @@ pub struct Stats {
 /// and would otherwise be reported as something the cache can serve.
 pub fn stats() -> io::Result<Stats> {
     match dir() {
-        Some(dir) => stats_in(&dir),
+        Some(dir) => {
+            secure_in(&dir)?;
+            stats_in(&dir)
+        }
         None => Ok(Stats::default()),
     }
 }
@@ -288,6 +411,76 @@ mod tests {
         let forged = serde_json::json!({"url": "https://other/b.gguf", "etag": "x", "len": 4});
         std::fs::write(meta, forged.to_string()).expect("write");
         assert!(cache.load(url).is_none(), "a collision must read as a miss");
+    }
+
+    #[test]
+    fn a_signed_url_is_cached_without_its_signature() {
+        let d = tempfile::tempdir().expect("temp dir");
+        let cache = Cache::at(d.path().join("headers"));
+        let url = "https://user:DEMO1@h.invalid/m.gguf?X-Sig=DEMO2";
+        cache.store(url, b"body", Some(4), Some("\"e1\""));
+        assert_eq!(cache.load(url).expect("hit").body, b"body");
+        assert!(
+            cache.load("https://h.invalid/m.gguf?X-Sig=OTHER").is_none(),
+            "another query can be another file"
+        );
+        for e in std::fs::read_dir(d.path().join("headers"))
+            .unwrap()
+            .flatten()
+        {
+            let held = std::fs::read_to_string(e.path()).unwrap();
+            assert!(!held.contains("DEMO"), "{held}");
+            #[cfg(unix)]
+            assert_eq!(mode(&e.path()), 0o600);
+        }
+        #[cfg(unix)]
+        assert_eq!(mode(&d.path().join("headers")), 0o700);
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn entries_of_older_versions_are_kept_without_their_secret() {
+        let d = tempfile::tempdir().expect("temp dir");
+        // As 0.8 wrote them: named after the hash of the whole URL, credentials included.
+        let old = |name: &str, url: &str| {
+            let meta = serde_json::json!({"url": url, "etag": "\"e1\"", "len": 4, "total": 9});
+            std::fs::write(d.path().join(format!("{name}.json")), meta.to_string()).unwrap();
+            std::fs::write(d.path().join(format!("{name}.bin")), b"body").unwrap();
+        };
+        let signed = "https://h.invalid/m.gguf?X-Sig=DEMO1";
+        let plain = "https://h.invalid/plain.gguf";
+        let login = "https://user:DEMO2@h.invalid/login.gguf";
+        old(&key(signed), signed);
+        old(&key(plain), plain);
+        old("0123456789abcdef", login);
+        std::fs::write(d.path().join("00000000000000aa.json"), "{\"url\":\"DEMO3").unwrap();
+        std::fs::write(d.path().join("notes.json"), "not ours").unwrap();
+
+        secure_in(d.path()).expect("secured");
+        let cache = Cache::at(d.path());
+        for url in [signed, plain, login] {
+            let e = cache.load(url).unwrap_or_else(|| panic!("{url} was lost"));
+            assert_eq!((e.body.as_slice(), e.total), (&b"body"[..], Some(9)));
+        }
+        let mut names = Vec::new();
+        for e in std::fs::read_dir(d.path()).unwrap().flatten() {
+            let held = std::fs::read_to_string(e.path()).unwrap();
+            assert!(!held.contains("DEMO"), "{held}");
+            names.push(e.file_name().into_string().unwrap());
+        }
+        assert_eq!(
+            names.len(),
+            7,
+            "three entries and a stranger's file: {names:?}"
+        );
+        assert!(names.contains(&"notes.json".to_string()));
+        secure_in(d.path()).expect("a second pass finds nothing to do");
+        assert!(cache.load(login).is_some());
     }
 
     #[test]

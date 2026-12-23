@@ -16,6 +16,8 @@
 //! So the traffic model splits routed-expert bytes from always-active bytes and scales
 //! only the former by top-k. That is what [`sift_core::model::TokenTraffic`] does.
 
+use crate::output::{shell_arg, shown};
+use crate::source::NO_SIZE;
 use anyhow::{Context, Result};
 use sift_core::engine::{self, Format, Installed, Regime};
 use sift_core::hub;
@@ -27,12 +29,12 @@ pub struct Candidate {
     pub label: String,
     /// The file this row describes, or the path a split set would have as one file.
     pub path: String,
-    /// What to pass `hf download` to get this quantization.
+    /// What to pass `hf download` to get this quantization, quoted for a shell.
     ///
     /// A path for a single file, a `--include` glob for a split set. Naming one shard
     /// would fetch a third of a model that then fails to load, which is a worse outcome
-    /// than no hint at all.
-    pub download_arg: String,
+    /// than no hint at all. `None` for a name no quoting makes safe to paste.
+    pub download_arg: Option<String>,
     pub size_bytes: u64,
     pub traffic: TokenTraffic,
     pub regime: Regime,
@@ -190,11 +192,45 @@ pub struct Target<'a> {
     pub quant: Option<&'a str>,
 }
 
+/// A quantization the repo lists that has no row in the table.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Absent {
+    pub quant: String,
+    pub path: String,
+    pub reason: String,
+}
+
+/// What reading a repo yielded.
+#[derive(Default)]
+pub struct Sweep {
+    pub read: Vec<Swept>,
+    /// Left out on purpose: known not to be a whole model of its own.
+    pub skipped: Vec<Absent>,
+    /// Could not be read, so nothing is known about them. With one of these the table is
+    /// not the whole repo, and what it recommends may not be the best there is.
+    pub missing: Vec<Absent>,
+}
+
+/// The error of a file that was read and is no model to recommend.
+///
+/// Told apart from one that could not be read: the first is an answer, the second is a
+/// hole in the sweep.
+#[derive(Debug)]
+struct NotWhole(String);
+
+impl std::fmt::Display for NotWhole {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotWhole {}
+
 /// A quantization whose headers have been read, waiting to be scored against a machine.
 pub struct Swept {
     label: String,
     path: String,
-    download_arg: String,
+    download_arg: Option<String>,
     size: u64,
     shape: model::ModelShape,
     format: Format,
@@ -205,7 +241,7 @@ pub struct Swept {
 struct Unit {
     label: String,
     path: String,
-    download_arg: String,
+    download_arg: Option<String>,
     size: Option<u64>,
     parts: Vec<String>,
 }
@@ -222,6 +258,8 @@ pub struct Listed<'a> {
     revision: String,
     units: Vec<Unit>,
     config: Option<serde_json::Value>,
+    skipped: Vec<Absent>,
+    missing: Vec<Absent>,
 }
 
 /// List a repo and decide what to read, without reading a single header.
@@ -242,41 +280,68 @@ pub fn list(target: Target) -> Result<Listed> {
     let (listing, config) = std::thread::scope(|scope| {
         let config = scope.spawn(|| hub::fetch_config(repo, target.revision.unwrap_or("main")));
         let listing = hub::list_weights(repo, target.revision);
-        (listing, config.join().ok().flatten().map(|(cfg, _)| cfg))
+        (listing, config.join())
     });
     let listing = listing?;
     // Pin every header fetch to the commit the listing describes.
     let revision = listing.revision(target.revision).to_string();
-    let listing_indexes = listing.indexes;
     let mut files = listing.files;
+    if target.only.is_some_and(|p| p.ends_with(".gguf")) {
+        files.retain(|f| !f.is_safetensors());
+    }
+    let indexes = hub::fetch_indexes(repo, &revision, &listing.indexes, &files);
+    let (mut whole, mut sets) = hub::group_models(&files, &indexes.read);
+    // One file of a model that an index describes is asked for with the rest of it, so the
+    // files are grouped before they are narrowed.
     if let Some(only) = target.only {
-        let base = |p: &str| hub::shard_position(p).map(|(b, _, _)| b);
-        let wanted = base(only).unwrap_or_else(|| only.to_string());
-        files.retain(|f| f.path == only || base(&f.path).as_deref() == Some(wanted.as_str()));
-        if files.is_empty() {
-            anyhow::bail!("`{only}` is not a weight file in `{repo}`");
+        let base = hub::shard_position(only).map_or(only.to_string(), |(b, _, _)| b);
+        whole.retain(|f| f.path == only);
+        sets.retain(|s| s.base.path == base || s.parts.iter().any(|p| p.path == only));
+        if whole.is_empty() && sets.is_empty() {
+            anyhow::bail!("`{}` is not a weight file in `{repo}`", shown(only));
         }
     }
-    let indexed = hub::fetch_indexes(repo, &revision, &listing_indexes, &files);
-    let (whole, sets) = hub::group_models(&files, &indexed);
+    let (mut units, skipped) = plan_units(&whole, &sets);
+
     // Only safetensors keeps its architecture numbers in `config.json`; a GGUF carries its
     // own, and a stray config beside it must not override them.
-    let config = config.filter(|_| {
-        files.iter().any(|f| f.is_safetensors()) || sets.iter().any(|s| s.base.is_safetensors())
-    });
-
-    let (mut units, skipped) = plan_units(&whole, &sets);
-    for why in skipped {
-        eprintln!("  skipped {why}");
+    let mut config = config
+        .map_err(|_| anyhow::anyhow!("fetching config.json panicked"))
+        .and_then(|c| Ok(c?));
+    if !units.iter().any(|u| u.path.ends_with(".safetensors")) {
+        config = Ok(None);
     }
+    let unread_config = config
+        .as_ref()
+        .err()
+        .map(|e| format!("its config.json could not be read: {e:#}"));
+    // Without its index a file may be a part, and without its config a model has no context
+    // memory and no architecture: what would be said about it is a guess.
+    let mut missing = Vec::new();
+    units.retain(|u| {
+        let doubt = indexes.doubt(&u.parts[0]).or_else(|| {
+            unread_config
+                .clone()
+                .filter(|_| u.path.ends_with(".safetensors"))
+        });
+        let known = doubt.is_none();
+        missing.extend(doubt.map(|why| u.absent(why)));
+        known
+    });
+    let config = config.ok().flatten().map(|(cfg, _)| cfg);
 
     // `repo:QUANT` narrows before a single header is read: the labels come from file
     // names, and reading 25 headers to show one row was most of the time `fit` took.
     if let Some(q) = target.quant {
-        let labels: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+        let labels: Vec<&str> = units
+            .iter()
+            .map(|u| u.label.as_str())
+            .chain(missing.iter().map(|m| m.quant.as_str()))
+            .collect();
         let keep = matching(&labels, q)?;
         let mut keep = keep.into_iter();
         units.retain(|_| keep.next().unwrap_or(false));
+        missing.retain(|_| keep.next().unwrap_or(false));
     }
 
     Ok(Listed {
@@ -284,16 +349,31 @@ pub fn list(target: Target) -> Result<Listed> {
         revision,
         units,
         config,
+        skipped,
+        missing,
     })
 }
 
+impl Unit {
+    /// This model as one without a row, and why.
+    fn absent(&self, reason: String) -> Absent {
+        Absent {
+            quant: self.label.clone(),
+            path: self.path.clone(),
+            reason: sift_core::http::redact(&reason),
+        }
+    }
+}
+
 /// Read every listed model's headers, one part per unit of work.
-pub fn read(listed: Listed) -> Result<Vec<Swept>> {
+pub fn read(listed: Listed) -> Sweep {
     let Listed {
         repo,
         revision,
         units,
         config,
+        skipped,
+        missing,
     } = listed;
     let jobs: Vec<(usize, usize)> = units
         .iter()
@@ -322,15 +402,14 @@ pub fn read(listed: Listed) -> Result<Vec<Swept>> {
         }
     });
 
-    let mut out = Vec::with_capacity(units.len());
+    let mut out = Sweep {
+        read: Vec::with_capacity(units.len()),
+        skipped,
+        missing,
+    };
     for (unit, parts) in units.into_iter().zip(slots) {
         match assemble(parts, config.as_ref()) {
-            Ok(shape) if not_a_model(&shape).is_some() => eprintln!(
-                "  skipped {}: {}",
-                unit.path,
-                not_a_model(&shape).unwrap_or_default()
-            ),
-            Ok(shape) => out.push(Swept {
+            Ok(shape) => out.read.push(Swept {
                 size: unit.size.unwrap_or_else(|| shape.total_tensor_bytes()),
                 format: engine::format_of(&unit.path, config.as_ref()),
                 // GGUF carries its own architecture, and no engine limited to some
@@ -345,10 +424,16 @@ pub fn read(listed: Listed) -> Result<Vec<Swept>> {
                 download_arg: unit.download_arg,
                 shape,
             }),
-            Err(e) => eprintln!("  skipped {}: {e:#}", unit.label),
+            Err(e) => {
+                let absent = unit.absent(format!("{e:#}"));
+                match e.downcast_ref::<NotWhole>() {
+                    Some(_) => out.skipped.push(absent),
+                    None => out.missing.push(absent),
+                }
+            }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Score swept quantizations against this machine, at a given context length.
@@ -416,6 +501,7 @@ fn read_part(repo: &str, revision: &str, path: &str, index: usize) -> Result<Hea
         let st =
             model::Safetensors::parse(&mut remote).with_context(|| format!("reading {path}"))?;
         remote.persist();
+        whole_file(remote.total_size(), |n| st.defect(n))?;
         return Ok(Header::Safetensors(st));
     }
     let mut remote = RemoteFile::new(url);
@@ -424,7 +510,16 @@ fn read_part(repo: &str, revision: &str, path: &str, index: usize) -> Result<Hea
     }
     let g = model::Gguf::parse(&mut remote).with_context(|| format!("reading {path}"))?;
     remote.persist();
+    whole_file(remote.total_size(), |n| g.defect(n))?;
     Ok(Header::Gguf(g))
+}
+
+/// Refuse a file that is shorter than its own header says.
+fn whole_file(size: Option<u64>, defect: impl Fn(u64) -> Option<String>) -> Result<()> {
+    match defect(size.context(NO_SIZE)?) {
+        Some(why) => Err(NotWhole(why).into()),
+        None => Ok(()),
+    }
 }
 
 /// Merge one model's parts, in order, into its shape.
@@ -443,10 +538,18 @@ fn assemble(
             Header::Safetensors(st) => safetensors.push(st),
         }
     }
-    if !safetensors.is_empty() {
-        return Ok(model::safetensors::model_shape(safetensors, config));
+    let shape = if safetensors.is_empty() {
+        model::ModelShape::sharded(&ggufs).context("a model with no parts")?
+    } else {
+        model::safetensors::model_shape(safetensors, config)
+    };
+    let defect = model::split_defect(&ggufs)
+        .or_else(|| shape.empty_defect())
+        .or_else(|| not_a_model(&shape).map(str::to_owned));
+    match defect {
+        Some(why) => Err(NotWhole(why).into()),
+        None => Ok(shape),
     }
-    model::ModelShape::sharded(&ggufs).context("a model with no parts")
 }
 
 /// Turn grouped files into the models to read, and say what was left out and why.
@@ -456,13 +559,18 @@ fn assemble(
 /// adjunct or an alternative — MiMo-V2.6's `audio_tokenizer/` and `dflash/` draft model,
 /// gpt-oss's `original/` — and listing it as a quantization got a 1.9 GB audio tokenizer
 /// recommended. GGUF quants in subdirectories (`BF16/`) are quants and stay.
-fn plan_units(whole: &[hub::RepoFile], sets: &[hub::ShardSet]) -> (Vec<Unit>, Vec<String>) {
+fn plan_units(whole: &[hub::RepoFile], sets: &[hub::ShardSet]) -> (Vec<Unit>, Vec<Absent>) {
+    let absent = |f: &hub::RepoFile, reason: String| Absent {
+        quant: f.quant_label(),
+        path: f.path.clone(),
+        reason,
+    };
     let mut units: Vec<Unit> = whole
         .iter()
         .map(|f| Unit {
             label: f.quant_label(),
             path: f.path.clone(),
-            download_arg: f.path.clone(),
+            download_arg: file_arg(&f.path),
             size: f.size,
             parts: vec![f.path.clone()],
         })
@@ -472,19 +580,13 @@ fn plan_units(whole: &[hub::RepoFile], sets: &[hub::ShardSet]) -> (Vec<Unit>, Ve
         // Some publishers (Qwen) ship each quantization twice, whole and split. The split
         // copy is the same weights; listing both showed one model twice under one name.
         if whole.iter().any(|f| f.path == set.base.path) {
-            skipped.push(format!(
-                "{}: the same model as {}, split into parts",
-                set.base.quant_label(),
-                set.base.path
-            ));
+            let why = format!("the same model as {}, split into parts", set.base.path);
+            skipped.push(absent(&set.base, why));
             continue;
         }
         if !set.is_complete() {
-            skipped.push(format!(
-                "{}: the repo does not hold all {} parts of it",
-                set.base.quant_label(),
-                set.expected
-            ));
+            let why = format!("the repo does not hold all {} parts of it", set.expected);
+            skipped.push(absent(&set.base, why));
             continue;
         }
         // Every part, not just the first. Each shard carries only its own slice of the
@@ -507,10 +609,9 @@ fn plan_units(whole: &[hub::RepoFile], sets: &[hub::ShardSet]) -> (Vec<Unit>, Ve
         units.retain(|u| {
             let adjunct = u.path.ends_with(".safetensors") && u.path.contains('/');
             if adjunct {
-                skipped.push(format!(
-                    "{}: a checkpoint in a subdirectory beside the repo's own model",
-                    u.path
-                ));
+                skipped.push(
+                    u.absent("a checkpoint in a subdirectory beside the repo's own model".into()),
+                );
             }
             !adjunct
         });
@@ -522,9 +623,9 @@ fn plan_units(whole: &[hub::RepoFile], sets: &[hub::ShardSet]) -> (Vec<Unit>, Ve
 ///
 /// The set's own name gives it when its parts follow the `-0000x-of-0000N` convention.
 /// Parts an index named however their publisher liked get the longest prefix they share.
-fn download_glob(base_path: &str, parts: &[String]) -> String {
+fn download_glob(base_path: &str, parts: &[String]) -> Option<String> {
     if let [only] = parts {
-        return only.clone();
+        return file_arg(only);
     }
     let named = shard_glob(base_path);
     let stem_ext = [".gguf", ".safetensors"]
@@ -556,7 +657,38 @@ fn download_glob(base_path: &str, parts: &[String]) -> String {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    format!("--include \"{}*{ext}\"", &first[..common])
+    include_arg(&first[..common], &ext)
+}
+
+/// One file as an argument of `hf download`, quoted for a shell.
+fn file_arg(path: &str) -> Option<String> {
+    let arg = shell_arg(path)?;
+    // `--local-dir=….gguf` is a file name too; after `--` it is not an option.
+    Some(if path.starts_with('-') {
+        format!("-- {arg}")
+    } else {
+        arg
+    })
+}
+
+/// `--include` with a pattern that matches what starts with `prefix` and ends with `ext`.
+///
+/// `hf` matches with Python's `fnmatch`, where a bracket makes a set: a name that holds one
+/// would not match itself.
+fn include_arg(prefix: &str, ext: &str) -> Option<String> {
+    let literal: String = prefix
+        .chars()
+        .map(|c| match c {
+            '[' | '?' | '*' => format!("[{c}]"),
+            c => c.to_string(),
+        })
+        .collect();
+    let pattern = shell_arg(&format!("{literal}*{ext}"))?;
+    Some(if prefix.starts_with('-') {
+        format!("--include={pattern}")
+    } else {
+        format!("--include {pattern}")
+    })
 }
 
 /// Why a file that parsed is still not a model to recommend, if it is not.
@@ -565,7 +697,7 @@ fn download_glob(base_path: &str, parts: &[String]) -> String {
 /// shipped under any other name, by what their own headers say they are: a multimodal
 /// projector (`clip`), a speculative-decoding head (EAGLE, DFlash, Medusa) that only runs
 /// beside the model it was trained for, or a few layers of a model split off into a file.
-fn not_a_model(shape: &model::ModelShape) -> Option<&'static str> {
+pub fn not_a_model(shape: &model::ModelShape) -> Option<&'static str> {
     match shape.architecture()? {
         "clip" => Some("a vision or audio projector, not a model"),
         "eagle" | "eagle3" | "dflash" | "medusa" => {
@@ -584,13 +716,12 @@ fn not_a_model(shape: &model::ModelShape) -> Option<&'static str> {
 ///
 /// The extension is carried through rather than assumed: a safetensors set given a
 /// `.gguf` pattern matches nothing, and the user finds out only after the command runs.
-fn shard_glob(base_path: &str) -> String {
-    for ext in [".gguf", ".safetensors"] {
-        if let Some(stem) = base_path.strip_suffix(ext) {
-            return format!("--include \"{stem}-*{ext}\"");
-        }
-    }
-    format!("--include \"{base_path}-*\"")
+fn shard_glob(base_path: &str) -> Option<String> {
+    let (stem, ext) = [".gguf", ".safetensors"]
+        .iter()
+        .find_map(|ext| Some((base_path.strip_suffix(ext)?, *ext)))
+        .unwrap_or((base_path, ""));
+    include_arg(&format!("{stem}-"), ext)
 }
 
 /// Keep only the candidates whose quantization matches `quant`.
@@ -634,8 +765,9 @@ fn matching(labels: &[&str], quant: &str) -> Result<Vec<bool>> {
         .collect();
     if !keep.iter().any(|&k| k) {
         anyhow::bail!(
-            "no quantization matching `{quant}` in this repo. Available: {}",
-            labels.join(", ")
+            "no quantization matching `{}` in this repo. Available: {}",
+            shown(quant),
+            shown(&labels.join(", "))
         );
     }
     Ok(keep)
@@ -649,7 +781,7 @@ fn matching(labels: &[&str], quant: &str) -> Result<Vec<bool>> {
 fn build(
     label: String,
     path: String,
-    download_arg: String,
+    download_arg: Option<String>,
     size: u64,
     shape: &model::ModelShape,
     format: Format,
@@ -747,11 +879,31 @@ pub fn recommended(cands: &[Candidate]) -> Option<&Candidate> {
         .max_by_key(|c| c.rank())
 }
 
-/// The command that downloads a candidate.
+/// The command that downloads a candidate, or `None` when a name in it cannot be pasted
+/// safely.
 ///
-/// `hf`, the HuggingFace CLI that replaced the deprecated `huggingface-cli`.
-pub fn download_command(repo: &str, c: &Candidate) -> String {
-    format!("hf download {repo} {}", c.download_arg)
+/// `hf`, the HuggingFace CLI that replaced the deprecated `huggingface-cli`. A revision the
+/// user named goes with it: the default branch can hold another file under the same name.
+pub fn download_command(repo: &str, revision: Option<&str>, c: &Candidate) -> Option<String> {
+    let mut command = format!("hf download {}", shell_arg(repo)?);
+    if let Some(r) = revision.filter(|&r| r != "main") {
+        let sep = if r.starts_with('-') { '=' } else { ' ' };
+        command += &format!(" --revision{sep}{}", shell_arg(r)?);
+    }
+    Some(format!("{command} {}", c.download_arg.as_ref()?))
+}
+
+/// Why there is no [`download_command`].
+const NO_COMMAND: &str = "its name holds characters that are not safe to paste into a shell";
+
+/// What a repo was read as, for either report.
+pub struct Answer<'a> {
+    pub repo: &'a str,
+    /// The revision the user named, if any.
+    pub revision: Option<&'a str>,
+    pub cands: &'a [Candidate],
+    pub skipped: &'a [Absent],
+    pub missing: &'a [Absent],
 }
 
 /// Whether the context asked for runs past what the model was trained on.
@@ -772,12 +924,14 @@ pub struct Machine<'a> {
 }
 
 /// Emit the same evaluation as [`report`], as one JSON document on stdout.
-pub fn report_json(
-    repo: &str,
-    cands: &[Candidate],
-    machine: &Machine,
-    context_tokens: u64,
-) -> Result<()> {
+pub fn report_json(answer: &Answer, machine: &Machine, context_tokens: u64) -> Result<()> {
+    let &Answer {
+        repo,
+        revision,
+        cands,
+        skipped,
+        missing,
+    } = answer;
     let Machine {
         facts,
         usable_ram,
@@ -816,6 +970,13 @@ pub fn report_json(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "repo": repo,
+            // Null for the default branch.
+            "revision": revision,
+            // False when some of the repo could not be read: `missing` names it, and what is
+            // recommended is the best of the rest.
+            "complete": missing.is_empty(),
+            "missing": missing,
+            "skipped": skipped,
             "machine": {
                 "model": facts.model,
                 "ram_bytes": facts.ram_bytes,
@@ -829,10 +990,14 @@ pub fn report_json(
             "context_exceeds_training": beyond_training(cands, context_tokens).is_some(),
             "recommended": best.map(|c| {
                 let rec = route_candidate(c, usable_ram, installed);
+                let command = download_command(repo, revision, c);
                 serde_json::json!({
                     "quant": c.label,
+                    "provisional": !missing.is_empty(),
                     "download_arg": c.download_arg,
-                    "download_command": download_command(repo, c),
+                    // Null when a name in it cannot be written safely for a shell.
+                    "download_refused": command.is_none().then_some(NO_COMMAND),
+                    "download_command": command,
                     "below_quality_floor": !c.meets_quality_floor(),
                     "engine": rec.engine.as_ref().map(|e| e.id),
                     "installed": rec.installed,
@@ -851,12 +1016,18 @@ pub fn report_json(
 
 /// Print the table and a recommendation.
 pub fn report(
-    repo: &str,
-    cands: &[Candidate],
+    answer: &Answer,
     usable_ram: u64,
     installed: &[Installed],
     context_tokens: u64,
 ) -> Result<()> {
+    let &Answer {
+        repo,
+        revision,
+        cands,
+        missing,
+        ..
+    } = answer;
     if cands.is_empty() {
         anyhow::bail!("no readable weight files in `{repo}`");
     }
@@ -926,7 +1097,7 @@ pub fn report(
 
         println!(
             "  {:<14} {:>6.2} GB {:>8} {} {:>11.3} {}  {}",
-            c.label,
+            shown(&c.label),
             c.size_bytes as f64 / 1e9,
             fits,
             bpw,
@@ -939,6 +1110,17 @@ pub fn report(
         );
     }
 
+    if !missing.is_empty() {
+        println!(
+            "\n  warning: {} of {} quantizations could not be read, so this is not the whole repo:",
+            missing.len(),
+            missing.len() + cands.len()
+        );
+        for m in missing {
+            println!("    {}: {}", shown(&m.quant), shown(&m.reason));
+        }
+    }
+
     // Rank on quality first, size never. See `Candidate::rank`: on Qwen3-30B-A3B, picking
     // the largest file that fits elects a 1-bit quant over a 3-bit one barely larger.
     let best = recommended(cands);
@@ -949,7 +1131,14 @@ pub fn report(
             // only fits with an empty context — and on the candidate's own format, so a
             // safetensors repo is not sent to an engine that only reads GGUF.
             let rec = route_candidate(c, usable_ram, installed);
-            println!("\n  recommended: {}", c.label);
+            if missing.is_empty() {
+                println!("\n  recommended: {}", shown(&c.label));
+            } else {
+                println!(
+                    "\n  best of what could be read: {} (run this again before you download)",
+                    shown(&c.label)
+                );
+            }
             if let Some(e) = &rec.engine {
                 println!("    engine     {} — {}", e.name, rec.reason);
                 if !rec.installed {
@@ -972,11 +1161,19 @@ pub fn report(
                     ""
                 );
             }
-            println!("    download   {}", download_command(repo, c));
+            match download_command(repo, revision, c) {
+                Some(command) => println!("    download   {command}"),
+                None => println!("    download   no command to paste: {NO_COMMAND}"),
+            }
         }
         None => {
             println!(
-                "\n  nothing here fits in {:.1} GiB of usable memory.",
+                "\n  nothing {} fits in {:.1} GiB of usable memory.",
+                if missing.is_empty() {
+                    "here"
+                } else {
+                    "that could be read"
+                },
                 sift_core::gib(usable_ram)
             );
             let smallest = cands.first().context("no candidates")?;
@@ -984,7 +1181,7 @@ pub fn report(
             if let Some(e) = &rec.engine {
                 println!(
                     "    the smallest option is {} at {:.2} GB.",
-                    smallest.label,
+                    shown(&smallest.label),
                     smallest.size_bytes as f64 / 1e9
                 );
                 println!("    {} can still run it: {}", e.name, rec.reason);
@@ -1020,7 +1217,7 @@ mod tests {
         Candidate {
             label: label.into(),
             path: format!("M-{label}.gguf"),
-            download_arg: format!("{label}.gguf"),
+            download_arg: Some(format!("{label}.gguf")),
             size_bytes,
             traffic: TokenTraffic {
                 expert_bytes: 0,
@@ -1374,8 +1571,8 @@ mod sweep_tests {
         assert_eq!(skipped.len(), 2);
         // The download pattern must match every part, whatever the parts are called.
         assert_eq!(
-            units[0].download_arg,
-            "--include \"model_pp0_ep*.safetensors\""
+            units[0].download_arg.as_deref(),
+            Some("--include \"model_pp0_ep*.safetensors\"")
         );
     }
 
@@ -1387,16 +1584,16 @@ mod sweep_tests {
             "第二.safetensors".to_string(),
         ];
         assert_eq!(
-            download_glob("model.safetensors", &parts),
-            "--include \"第*.safetensors\""
+            download_glob("model.safetensors", &parts).as_deref(),
+            Some("--include \"第*.safetensors\"")
         );
     }
 
     #[test]
     fn a_one_part_index_downloads_its_one_file() {
         assert_eq!(
-            download_glob("model.safetensors", &["model.safetensors".to_string()]),
-            "model.safetensors"
+            download_glob("model.safetensors", &["model.safetensors".to_string()]).as_deref(),
+            Some("model.safetensors")
         );
     }
 
@@ -1436,7 +1633,10 @@ mod sweep_tests {
         let (units, skipped) = plan_units(&whole, &sets);
         assert_eq!(units.len(), 2);
         assert!(skipped.is_empty());
-        assert_eq!(units[1].download_arg, "--include \"BF16/M-BF16-*.gguf\"");
+        assert_eq!(
+            units[1].download_arg.as_deref(),
+            Some("--include \"BF16/M-BF16-*.gguf\"")
+        );
     }
 
     fn safetensors(name: &str) -> model::Safetensors {
@@ -1488,7 +1688,7 @@ mod download_tests {
     fn a_split_model_downloads_every_part_not_just_the_first() {
         // Naming one shard fetches a third of a model that then fails to load — worse
         // than giving no hint at all.
-        let g = shard_glob("Q4_K_M/Qwen3-235B-A22B-Q4_K_M.gguf");
+        let g = shard_glob("Q4_K_M/Qwen3-235B-A22B-Q4_K_M.gguf").unwrap();
         assert_eq!(g, "--include \"Q4_K_M/Qwen3-235B-A22B-Q4_K_M-*.gguf\"");
         assert!(g.contains('"'), "must be quoted against shell expansion");
     }
@@ -1498,14 +1698,17 @@ mod download_tests {
         // A `.gguf` pattern on a safetensors set matches nothing, and the user finds out
         // only after the download command runs and fetches zero files.
         assert_eq!(
-            shard_glob("model.safetensors"),
+            shard_glob("model.safetensors").unwrap(),
             "--include \"model-*.safetensors\""
         );
     }
 
     #[test]
     fn a_base_path_without_a_known_extension_still_yields_a_usable_pattern() {
-        assert_eq!(shard_glob("Model-Q8_0"), "--include \"Model-Q8_0-*\"");
+        assert_eq!(
+            shard_glob("Model-Q8_0").unwrap(),
+            "--include \"Model-Q8_0-*\""
+        );
     }
 }
 
@@ -1564,7 +1767,7 @@ mod format_tests {
         let c = Candidate {
             label: "model".into(),
             path: "model.safetensors".into(),
-            download_arg: "model.safetensors".into(),
+            download_arg: Some("model.safetensors".into()),
             size_bytes: size,
             traffic: TokenTraffic {
                 expert_bytes: 0,

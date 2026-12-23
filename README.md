@@ -75,6 +75,8 @@ costs tens of kilobytes; all 163 shards of DeepSeek-V3 cost 12 MB.
 
 Gated repos work with your HuggingFace token: `sift` reads `HF_TOKEN` (or the file
 `hf auth login` writes) and sends it to `huggingface.co` only, never in a command line.
+A signed URL works too: the query and credentials that make it a secret are passed to
+`curl` out of sight of the process table, and are never printed or cached.
 
 This matters because the alternative — shipping a catalog — rots. The most popular tool in
 this space compiles a model list into its binary, and its top user complaint is that it
@@ -173,8 +175,31 @@ sift cache [--clear]                   what the header cache holds, and empty it
 `/blob/` one your browser shows works), or any URL, in GGUF **or safetensors** — a
 safetensors repo is sized from `data_offsets` and its `config.json` (MLX, GPTQ and AWQ
 weights counted unpacked), split across as many files as it likes, and routed to an engine
-that can actually open it. Every command takes `--json`, and under `--json` even a failure
-is a JSON object on stdout.
+that can actually open it. A file from another revision (`/blob/v2/…`) is recommended with
+its `--revision`, and every part of a printed command is quoted for the shell it is pasted
+into.
+
+Every command takes `--json`, and under `--json` even a failure is a JSON object on stdout,
+`{"error": …}`, arguments the parser refuses included. The exit code says the same with
+either output:
+
+| Code | Meaning |
+|---|---|
+| 0 | the answer, whole |
+| 1 | no answer: the error says why |
+| 2 | the arguments were not understood |
+| 3 | an answer from what could be read, and something could not |
+
+On 3, the output names what is missing: `missing` in `fit --json`, `unread` and the rows with
+an `error` in `ls --json`, `disk_errors` in `doctor --json`, with `complete: false` in the
+first two. `fit` then gives the best of the rest, and says to run it again rather than
+recommend it. A file that was read and is not a model by itself is an answer, not a gap:
+`fit` lists it under `skipped`.
+
+`route` and `plan` refuse what is not a whole model, and `inspect` shows it with a warning.
+That is read from the files, not their names: the split keys of a renamed GGUF shard, the
+`model.safetensors.index.json` beside a safetensors file, and tensors that end past the end
+of the file, as they do in a download that stopped.
 
 `sift ls` is the one view across tools that cannot see each other — LM Studio (wherever
 its settings put the models), Ollama, colibri, the HuggingFace cache that `hf download`
@@ -198,7 +223,8 @@ $ sift ls
 Headers are cached in `~/.sift/cache/` and revalidated by ETag, so a repeated sweep costs
 one small conditional request per file instead of the bytes again — 3.42s to 0.68s on a
 13-quant repo. A `304` proves the cached header is still the file on the server; nothing is
-served on trust. `SIFT_NO_CACHE=1` switches it off.
+served on trust. `SIFT_NO_CACHE=1` switches it off. Only you can read the files, and what
+an earlier version stored of a signed URL is removed the first time the cache is used.
 
 ## Measured on an Apple M5, 16 GB
 
@@ -377,6 +403,10 @@ Shipped and imperfect, recorded rather than hidden.
 - **The header cache has a bound, not a policy.** Entries are validated by ETag and never
   expire, so age is not evidence of staleness and nothing is evicted automatically.
   `sift cache` shows what it holds and `sift cache --clear` empties it.
+- **A renamed safetensors part without its index is not recognised.** GGUF writes the split
+  into every part's header; safetensors keeps it in the index alone.
+- **A secret in the path of a URL is not recognised.** What `sift` hides is the query, the
+  fragment and `user:password@`.
 - **Engine detection can still be wrong in the safe direction.** It probes install paths, so
   an engine somewhere unusual reads as "not found here" — never as "not installed".
 

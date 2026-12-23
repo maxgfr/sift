@@ -3,7 +3,8 @@
 //! Every request `sift` makes goes through `curl` — the hub listing, the `config.json`,
 //! the header ranges — and every one of them needs the same two things done the same way:
 //! a token for gated repos, sent only to HuggingFace and never on a command line, and URLs
-//! that curl does not reinterpret.
+//! that curl does not reinterpret. A URL can be a secret too — a signed one is a password to
+//! its file — so it stays off the command line as well, and [`redact`] is how one is shown.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -94,6 +95,57 @@ pub fn is_huggingface(url: &str) -> bool {
     host == "huggingface.co" || host.ends_with(".huggingface.co")
 }
 
+/// What stands in for the part of a URL that is not shown.
+const REDACTED: &str = "[redacted]";
+
+/// A URL fit to show or to store: its credentials, query and fragment replaced.
+///
+/// A signed URL carries its signature in the query, and `https://user:password@host` its
+/// password in the authority. Which query parameters are secret depends on the server, so
+/// none is kept. A URL with nothing to hide comes back unchanged.
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (head, tail) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    let (authority, path) = head.split_at(head.find('/').unwrap_or(head.len()));
+    let mut out = format!("{scheme}://");
+    match authority.rsplit_once('@') {
+        Some((_, host)) => out.extend([REDACTED, "@", host]),
+        None => out.push_str(authority),
+    }
+    out.push_str(path);
+    if tail.len() > 1 {
+        out.extend([&tail[..1], REDACTED]);
+    } else {
+        out.push_str(tail);
+    }
+    out
+}
+
+/// `text` with every URL in it passed through [`redact_url`].
+///
+/// For messages written elsewhere, such as curl's or the argument parser's. A URL ends at
+/// the next white space: closing on a quote or a bracket would leave the rest of a query
+/// that holds one in the open.
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        let url = word.trim_end();
+        // Already redacted: a second pass must not eat the punctuation that follows.
+        let done = url
+            .split_once(&format!("?{REDACTED}"))
+            .is_some_and(|(_, after)| !after.contains(char::is_alphanumeric));
+        if !url.contains("://") || done {
+            out.push_str(word);
+            continue;
+        }
+        out.push_str(&redact_url(url));
+        out.push_str(&word[url.len()..]);
+    }
+    out
+}
+
 /// Percent-encode a path, keeping `/` as the separator.
 ///
 /// HuggingFace file names can hold spaces, `#`, `?` and brackets. Unencoded, the first
@@ -127,11 +179,26 @@ fn encode(s: &str, keep_slash: bool) -> String {
 
 /// A `curl` invocation for one URL, with authentication when the URL is HuggingFace's.
 ///
-/// The token travels on stdin as a header file (`-H @-`), never in argv, where any user
-/// on the machine could read it from the process table.
+/// The URL and the token travel on stdin as a config file (`-K -`), never in argv, where any
+/// user on the machine could read them from the process table.
 pub struct Curl {
     cmd: Command,
-    auth: Option<String>,
+    config: String,
+    authenticated: bool,
+}
+
+/// One `name = "value"` line of a curl config file.
+fn config_line(name: &str, value: &str) -> String {
+    let mut line = format!("{name} = \"");
+    for c in value.chars() {
+        match c {
+            '"' | '\\' => line.extend(['\\', c]),
+            '\n' => line.push_str("\\n"),
+            '\r' => line.push_str("\\r"),
+            c => line.push(c),
+        }
+    }
+    line + "\"\n"
 }
 
 impl Curl {
@@ -145,39 +212,40 @@ impl Curl {
         S: AsRef<std::ffi::OsStr>,
     {
         let mut cmd = Command::new("curl");
-        cmd.args(["-sS", "--globoff"]).args(args);
-        let auth = is_huggingface(url)
-            .then(token)
-            .flatten()
-            .map(|t| format!("Authorization: Bearer {t}\n"));
-        if auth.is_some() {
-            cmd.args(["-H", "@-"]);
+        cmd.args(["-sS", "--globoff"]).args(args).args(["-K", "-"]);
+        let token = is_huggingface(url).then(token).flatten();
+        let mut config = config_line("url", url);
+        if let Some(t) = &token {
+            config += &config_line("header", &format!("Authorization: Bearer {t}"));
         }
-        cmd.arg(url);
-        Self { cmd, auth }
+        Self {
+            cmd,
+            config,
+            authenticated: token.is_some(),
+        }
     }
 
     /// Whether a token is being sent.
     pub fn authenticated(&self) -> bool {
-        self.auth.is_some()
+        self.authenticated
     }
 
     /// Start curl with stdout and stderr piped.
     pub fn spawn(mut self) -> io::Result<Child> {
         self.cmd
-            .stdin(if self.auth.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = self
             .cmd
             .spawn()
             .map_err(|e| io::Error::other(format!("running curl: {e}")))?;
-        if let (Some(auth), Some(mut stdin)) = (self.auth, child.stdin.take()) {
-            stdin.write_all(auth.as_bytes())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            match stdin.write_all(self.config.as_bytes()) {
+                // curl left before it read its config: what it has to say is on its stderr.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                written => written?,
+            }
         }
         Ok(child)
     }
@@ -327,6 +395,44 @@ mod tests {
             "Q4_K_M/model-Q4_K_M.gguf"
         );
         assert_eq!(encode_path("a b#c?[1].gguf"), "a%20b%23c%3F%5B1%5D.gguf");
+    }
+
+    #[test]
+    fn a_url_is_shown_without_what_makes_it_secret() {
+        for (url, shown) in [
+            ("https://h.example/m.gguf", "https://h.example/m.gguf"),
+            (
+                "https://h.example/a@b/m.gguf",
+                "https://h.example/a@b/m.gguf",
+            ),
+            (
+                "https://h.example/m.gguf?X-Sig=DEMO/a?b",
+                "https://h.example/m.gguf?[redacted]",
+            ),
+            (
+                "https://u:p@w@h.example:8/m.gguf#t=1",
+                "https://[redacted]@h.example:8/m.gguf#[redacted]",
+            ),
+            ("https://h.example?k=DEMO", "https://h.example?[redacted]"),
+            ("org/repo:Q4", "org/repo:Q4"),
+        ] {
+            assert_eq!(redact_url(url), shown);
+            assert_eq!(redact_url(shown), shown, "redacting twice changes nothing");
+        }
+        assert_eq!(
+            redact("reading https://h/x?k=\"DEMO\" failed,\nsee https://hf.co/docs"),
+            "reading https://h/x?[redacted] failed,\nsee https://hf.co/docs"
+        );
+        let once = redact("fetching https://h/x?[redacted]: HTTP 403");
+        assert_eq!(once, "fetching https://h/x?[redacted]: HTTP 403");
+    }
+
+    #[test]
+    fn a_config_value_cannot_end_its_own_line() {
+        assert_eq!(
+            config_line("url", "https://h/a\"b\\c\nheader = x"),
+            "url = \"https://h/a\\\"b\\\\c\\nheader = x\"\n"
+        );
     }
 
     #[test]

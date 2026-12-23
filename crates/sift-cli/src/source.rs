@@ -15,9 +15,11 @@
 //! exists always wins: someone with a directory named `org/repo` should get their file,
 //! not a network request.
 
+use crate::output::{shell_arg, shown};
 use anyhow::{bail, Context, Result};
+use sift_core::http::redact_url;
 use sift_core::hub::{self, HubFile, RepoFile};
-use sift_core::model::{hf_url_at, Gguf, RemoteFile};
+use sift_core::model::{hf_url_at, Gguf, RemoteFile, Safetensors};
 use std::path::{Path, PathBuf};
 
 /// What a model reference names, before anything is fetched.
@@ -43,23 +45,35 @@ impl RepoRef {
             return Ok(RepoRef::Path(as_path.to_path_buf()));
         }
 
+        let known = |repo: String| match hub::is_repo_id(&repo) {
+            true => Ok(repo),
+            false => bail!(
+                "`{}` is not a name a HuggingFace repo can have",
+                shown(&repo)
+            ),
+        };
         if let Some(f) = hub::parse_hub_url(reference) {
-            return Ok(RepoRef::HubFile(f));
+            return Ok(RepoRef::HubFile(HubFile {
+                repo: known(f.repo)?,
+                ..f
+            }));
         }
         if let Some(repo) = hub_repo_url(reference) {
             return Ok(RepoRef::Repo {
-                repo,
+                repo: known(repo)?,
                 quant: quant_flag.map(str::to_owned),
             });
         }
-        if reference.starts_with("http://") || reference.starts_with("https://") {
+        // Compared without case, as schemes are: `HTTPS://…` is not a file name.
+        let scheme = reference.split_once("://").map(|(s, _)| s);
+        if scheme.is_some_and(|s| ["http", "https"].iter().any(|k| s.eq_ignore_ascii_case(k))) {
             return Ok(RepoRef::Url(reference.to_string()));
         }
 
         // A path that does not exist is a typo, not a hub repo. Asking HuggingFace about
         // `/models/x.gguf` produces a 404 that reads as a network problem.
         if looks_like_path(reference) {
-            bail!("no such file: {}", as_path.display());
+            bail!("no such file: {}", shown(&as_path.to_string_lossy()));
         }
 
         let (repo, inline) = split_quant(reference);
@@ -69,16 +83,12 @@ impl RepoRef {
             }
             (a, b) => a.or(b).map(str::to_owned),
         };
-        let parts: Vec<&str> = repo.split('/').collect();
-        if parts.len() != 2
-            || parts
-                .iter()
-                .any(|p| p.is_empty() || p.contains(char::is_whitespace))
-        {
+        if !hub::is_repo_id(repo) {
             bail!(
-                "`{reference}` is neither an existing path nor an `org/repo` reference.\n\
+                "`{}` is neither an existing path nor an `org/repo` reference.\n\
                  Try:  sift inspect ./model.gguf\n   \
-                 or:  sift inspect unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M"
+                 or:  sift inspect unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M",
+                shown(reference)
             );
         }
         Ok(RepoRef::Repo {
@@ -116,7 +126,7 @@ fn hub_repo_url(url: &str) -> Option<String> {
 pub enum Source {
     /// A model on this machine: the file named, or every part of the split model it is
     /// one shard of, in order.
-    Local(Vec<PathBuf>),
+    Local(LocalSet),
     /// A model on the network: one URL, or every part of a split model in order.
     Remote {
         urls: Vec<String>,
@@ -127,7 +137,17 @@ pub enum Source {
         repo: Option<String>,
         /// The revision the URLs are pinned to, for fetching the matching `config.json`.
         revision: String,
+        /// Why this is not known to be a whole model, from the repo's own indexes.
+        incomplete: Option<String>,
     },
+}
+
+/// The files of one model on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSet {
+    pub paths: Vec<PathBuf>,
+    /// Why they are not known to be a whole model, from the index beside them.
+    pub incomplete: Option<String>,
 }
 
 /// A model's shape, read from wherever it lives.
@@ -143,7 +163,106 @@ pub struct Loaded {
     /// The architecture as `config.json` names it, for a safetensors model that has one.
     /// Routing needs it for engines that run only some architectures.
     pub model_type: Option<String>,
+    /// Why no engine should be recommended for this and no speed stated: the files are part
+    /// of a model, are cut short, or contradict themselves.
+    pub problem: Option<String>,
+    /// Bytes the files take, when their sizes are known.
+    pub file_bytes: Option<u64>,
 }
+
+impl Loaded {
+    /// Refuse what [`Self::problem`] describes, for a command that would answer with
+    /// confidence. `inspect` shows the problem instead.
+    pub fn require_whole(&self, label: &str) -> Result<()> {
+        match &self.problem {
+            Some(why) => bail!("{} is not a whole model: {why}", shown(label)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What keeps files that parsed from being a model to recommend, if anything does.
+///
+/// `ends` is what the files' own lengths say, part by part. The other two are what the
+/// headers say: a renamed shard, and a file that holds a head or a projector.
+fn problem_of(
+    ends: impl IntoIterator<Item = Option<String>>,
+    ggufs: &[Gguf],
+    shape: &sift_core::model::ModelShape,
+) -> Option<String> {
+    ends.into_iter()
+        .flatten()
+        .next()
+        .or_else(|| sift_core::model::split_defect(ggufs))
+        .or_else(|| shape.empty_defect())
+        .or_else(|| crate::fit::not_a_model(shape).map(str::to_owned))
+        // Tensor names come from the file.
+        .map(|why| shown(&why).into_owned())
+}
+
+/// Read a local model's shape from its files. Payload is never read.
+///
+/// Shared by `ls` and the commands that take one model, so that they cannot disagree about
+/// which files make a model.
+pub fn read_local(paths: &[PathBuf]) -> Result<Loaded> {
+    let first = paths.first().context("a model with no parts")?;
+    let lengths = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()))
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("reading {}", shown(&first.to_string_lossy())))?;
+    let reading = |p: &Path| format!("reading {}", shown(&p.to_string_lossy()));
+    let file_bytes = Some(lengths.iter().sum());
+
+    if first.to_string_lossy().contains(".safetensors") {
+        let mut parts = Vec::with_capacity(paths.len());
+        for p in paths {
+            let mut f = std::fs::File::open(p).with_context(|| reading(p))?;
+            parts.push(Safetensors::parse(&mut f).with_context(|| reading(p))?);
+        }
+        let ends: Vec<_> = parts
+            .iter()
+            .zip(&lengths)
+            .map(|(s, &n)| s.defect(n))
+            .collect();
+        let config = local_config(first);
+        let shape = sift_core::model::safetensors::model_shape(parts, config.as_ref());
+        return Ok(Loaded {
+            problem: problem_of(ends, &[], &shape),
+            shape,
+            fetched: None,
+            format: sift_core::engine::format_of(&first.to_string_lossy(), config.as_ref()),
+            gguf: None,
+            model_type: config
+                .as_ref()
+                .and_then(sift_core::engine::model_type_of)
+                .map(str::to_owned),
+            file_bytes,
+        });
+    }
+
+    // `Gguf::open` buffers, so the header's thousands of small reads are not thousands of
+    // syscalls.
+    let parts = paths
+        .iter()
+        .map(|p| Gguf::open(p).with_context(|| reading(p)))
+        .collect::<Result<Vec<_>>>()?;
+    let ends = parts.iter().zip(&lengths).map(|(g, &n)| g.defect(n));
+    let shape = sift_core::model::ModelShape::sharded(&parts).context("a model with no parts")?;
+    Ok(Loaded {
+        problem: problem_of(ends, &parts, &shape),
+        shape,
+        fetched: None,
+        format: sift_core::engine::Format::Gguf,
+        gguf: parts.into_iter().next(),
+        model_type: None,
+        file_bytes,
+    })
+}
+
+/// Why a remote file whose size the server did not give cannot be vouched for.
+pub const NO_SIZE: &str = "the server does not say how long the file is, so nothing shows \
+                           that it is whole";
 
 /// The `config.json` beside a local safetensors file, if there is one.
 ///
@@ -259,6 +378,45 @@ impl Source {
                 }
                 Ok(Source::Local(local_parts(&p)))
             }
+            RepoRef::HubFile(f) if f.path.ends_with(".safetensors") => {
+                // What a safetensors file is part of, only the repo's indexes can say: the
+                // parts need not be numbered.
+                let listing = hub::list_weights(&f.repo, Some(&f.revision))?;
+                let indexes =
+                    hub::fetch_indexes(&f.repo, &f.revision, &listing.indexes, &listing.files);
+                let (_, sets) = hub::group_models(&listing.files, &indexes.read);
+                let set = sets
+                    .iter()
+                    .find(|s| s.parts.iter().any(|p| p.path == f.path));
+                let whole = set.filter(|s| s.is_complete());
+                let incomplete = indexes.doubt(&f.path).or_else(|| {
+                    let s = set.filter(|s| !s.is_complete())?;
+                    Some(format!(
+                        "it is one of the {} files of {}, and the repo does not hold them all",
+                        s.expected,
+                        shown(&s.base.path)
+                    ))
+                });
+                let label = RepoFile {
+                    path: whole.map_or(&f.path, |s| &s.base.path).clone(),
+                    size: None,
+                }
+                .quant_label();
+                let parts = match whole {
+                    Some(s) => s.parts.iter().map(|p| p.path.clone()).collect(),
+                    None => vec![f.path.clone()],
+                };
+                Ok(Source::Remote {
+                    urls: parts
+                        .iter()
+                        .map(|p| hf_url_at(&f.repo, &f.revision, p))
+                        .collect(),
+                    label: format!("{}:{label}", f.repo),
+                    repo: Some(f.repo),
+                    revision: f.revision,
+                    incomplete,
+                })
+            }
             // A HuggingFace page URL — the `blob` form a browser shows, or `resolve` —
             // names a repo, a revision and a file. Read as a raw URL, the `blob` form
             // fetched an HTML page; read this way it is the file, with the repo's
@@ -270,13 +428,7 @@ impl Source {
                 let set = match &shard_base {
                     Some(_) => {
                         let listing = hub::list_weights(&f.repo, Some(&f.revision))?;
-                        let indexed = hub::fetch_indexes(
-                            &f.repo,
-                            &f.revision,
-                            &listing.indexes,
-                            &listing.files,
-                        );
-                        parts_of(&listing.files, &indexed, &f.path)
+                        parts_of(&listing.files, &[], &f.path)
                     }
                     None => None,
                 };
@@ -298,22 +450,25 @@ impl Source {
                     label: format!("{}:{label}", f.repo),
                     repo: Some(f.repo),
                     revision: f.revision,
+                    incomplete: None,
                 })
             }
             RepoRef::Url(url) => Ok(Source::Remote {
-                label: url.rsplit('/').next().unwrap_or(&url).to_string(),
+                label: url_label(&url),
                 urls: vec![url],
                 repo: None,
                 revision: "main".to_string(),
+                incomplete: None,
             }),
             RepoRef::Repo { repo, quant } => {
                 let listing = hub::list_weights(&repo, None)?;
                 let revision = listing.revision(None).to_string();
-                let indexed =
+                let indexes =
                     hub::fetch_indexes(&repo, &revision, &listing.indexes, &listing.files);
-                let offered = models(&listing.files, &indexed);
+                let offered = models(&listing.files, &indexes.read);
                 let chosen = pick(&offered, quant.as_deref())
                     .with_context(|| format!("choosing a model from `{repo}`"))?;
+                let incomplete = indexes.doubt(&chosen.parts[0]);
                 Ok(Source::Remote {
                     urls: chosen
                         .parts
@@ -323,6 +478,7 @@ impl Source {
                     label: format!("{repo}:{}", chosen.label),
                     repo: Some(repo),
                     revision,
+                    incomplete,
                 })
             }
         }
@@ -334,10 +490,19 @@ impl Source {
     /// the filename.
     fn is_safetensors(&self) -> bool {
         match self {
-            Source::Local(paths) => paths
+            Source::Local(set) => set
+                .paths
                 .iter()
                 .any(|p| p.to_string_lossy().contains(".safetensors")),
             Source::Remote { urls, .. } => urls.iter().any(|u| u.contains(".safetensors")),
+        }
+    }
+
+    /// What the names and indexes around the model say against it, before it is read.
+    fn incomplete(&self) -> Option<&String> {
+        match self {
+            Source::Local(set) => set.incomplete.as_ref(),
+            Source::Remote { incomplete, .. } => incomplete.as_ref(),
         }
     }
 
@@ -353,46 +518,18 @@ impl Source {
     /// local file — the layout every MLX and HF download has. A bare file or URL with
     /// neither is reported as unsized, not guessed at.
     pub fn read_shape(&self) -> Result<Loaded> {
+        let mut loaded = self.read_files()?;
+        if let Some(why) = self.incomplete() {
+            loaded.problem = Some(why.clone());
+        }
+        Ok(loaded)
+    }
+
+    fn read_files(&self) -> Result<Loaded> {
         let safetensors = self.is_safetensors();
+        let reading = |url: &str| format!("reading {}", redact_url(url));
         match self {
-            Source::Local(paths) if safetensors => {
-                let mut parts = Vec::with_capacity(paths.len());
-                for p in paths {
-                    let mut f = std::fs::File::open(p)
-                        .with_context(|| format!("opening {}", p.display()))?;
-                    parts.push(
-                        sift_core::model::Safetensors::parse(&mut f)
-                            .with_context(|| format!("reading {}", p.display()))?,
-                    );
-                }
-                let first = paths.first().context("a model with no parts")?;
-                let config = local_config(first);
-                Ok(Loaded {
-                    shape: sift_core::model::safetensors::model_shape(parts, config.as_ref()),
-                    fetched: None,
-                    format: sift_core::engine::format_of(&first.to_string_lossy(), config.as_ref()),
-                    gguf: None,
-                    model_type: config
-                        .as_ref()
-                        .and_then(sift_core::engine::model_type_of)
-                        .map(str::to_owned),
-                })
-            }
-            Source::Local(paths) => {
-                let parts = paths
-                    .iter()
-                    .map(|p| Gguf::open(p).with_context(|| format!("reading {}", p.display())))
-                    .collect::<Result<Vec<_>>>()?;
-                let shape = sift_core::model::ModelShape::sharded(&parts)
-                    .context("a model with no parts")?;
-                Ok(Loaded {
-                    shape,
-                    fetched: None,
-                    format: sift_core::engine::Format::Gguf,
-                    gguf: parts.into_iter().next(),
-                    model_type: None,
-                })
-            }
+            Source::Local(set) => read_local(&set.paths),
             Source::Remote {
                 urls,
                 repo,
@@ -400,27 +537,37 @@ impl Source {
                 ..
             } if safetensors => {
                 let mut parts = Vec::with_capacity(urls.len());
+                let mut ends = Vec::with_capacity(urls.len());
+                let mut file_bytes = Some(0);
                 let mut header = 0;
                 for url in urls {
                     let mut f = RemoteFile::new(url.clone()).with_initial_fetch(8);
-                    parts.push(
-                        sift_core::model::Safetensors::parse(&mut f)
-                            .with_context(|| format!("reading {url}"))?,
-                    );
+                    let part = Safetensors::parse(&mut f).with_context(|| reading(url))?;
                     f.persist();
+                    ends.push(match f.total_size() {
+                        Some(n) => part.defect(n),
+                        None => Some(NO_SIZE.to_string()),
+                    });
+                    file_bytes = file_bytes.zip(f.total_size()).map(|(a, b)| a + b);
+                    parts.push(part);
                     header += f.bytes_fetched();
                 }
                 // Counted, but separately from the header: "nothing was downloaded" is a
                 // claim that should include every request made to back it, and a 660-byte
                 // config must not turn a revalidated header into "0.00 MiB of the model
                 // was read".
-                let (config, n) = match repo.as_deref().and_then(|r| hub::fetch_config(r, revision))
-                {
+                let fetched = match repo {
+                    Some(r) => hub::fetch_config(r, revision).context("reading config.json")?,
+                    None => None,
+                };
+                let (config, n) = match fetched {
                     Some((cfg, n)) => (Some(cfg), n),
                     None => (None, 0),
                 };
+                let shape = sift_core::model::safetensors::model_shape(parts, config.as_ref());
                 Ok(Loaded {
-                    shape: sift_core::model::safetensors::model_shape(parts, config.as_ref()),
+                    problem: problem_of(ends, &[], &shape),
+                    shape,
                     fetched: Some(Fetched { header, config: n }),
                     format: sift_core::engine::format_of(&urls[0], config.as_ref()),
                     gguf: None,
@@ -428,10 +575,13 @@ impl Source {
                         .as_ref()
                         .and_then(sift_core::engine::model_type_of)
                         .map(str::to_owned),
+                    file_bytes,
                 })
             }
             Source::Remote { urls, .. } => {
                 let mut parts = Vec::with_capacity(urls.len());
+                let mut ends = Vec::with_capacity(urls.len());
+                let mut file_bytes = Some(0);
                 let mut header = 0;
                 for (i, url) in urls.iter().enumerate() {
                     let mut f = RemoteFile::new(url.clone());
@@ -439,18 +589,26 @@ impl Source {
                     if i > 0 {
                         f = f.with_initial_fetch(64 << 10);
                     }
-                    parts.push(Gguf::parse(&mut f).with_context(|| format!("reading {url}"))?);
+                    let part = Gguf::parse(&mut f).with_context(|| reading(url))?;
                     f.persist();
+                    ends.push(match f.total_size() {
+                        Some(n) => part.defect(n),
+                        None => Some(NO_SIZE.to_string()),
+                    });
+                    file_bytes = file_bytes.zip(f.total_size()).map(|(a, b)| a + b);
+                    parts.push(part);
                     header += f.bytes_fetched();
                 }
                 let shape = sift_core::model::ModelShape::sharded(&parts)
                     .context("a model with no parts")?;
                 Ok(Loaded {
+                    problem: problem_of(ends, &parts, &shape),
                     shape,
                     fetched: Some(Fetched { header, config: 0 }),
                     format: sift_core::engine::Format::Gguf,
                     gguf: parts.into_iter().next(),
                     model_type: None,
+                    file_bytes,
                 })
             }
         }
@@ -461,23 +619,35 @@ impl Source {
     /// [`Source::resolve`] reads a part together with its set when the set is there. What
     /// is left is a fraction no engine can load, and an engine or a speed for it would be a
     /// confident answer about a model that does not exist. `inspect` still reads it.
+    ///
+    /// This is what names and indexes tell without reading a header. A part under another
+    /// name is recognised once it is read: see [`Loaded::require_whole`].
     pub fn require_complete(&self) -> Result<()> {
+        let label = self.label();
+        if let Some(why) = self.incomplete() {
+            bail!("{} is not a whole model: {why}", shown(&label));
+        }
         let only = match self {
-            Source::Local(paths) => match paths.as_slice() {
+            Source::Local(set) => match set.paths.as_slice() {
                 [p] => p.to_string_lossy().into_owned(),
                 _ => return Ok(()),
             },
             Source::Remote { urls, .. } => match urls.as_slice() {
-                [u] => u.split(['?', '#']).next().unwrap_or(u).to_string(),
+                [u] => u.clone(),
                 _ => return Ok(()),
             },
         };
-        match hub::shard_position(&only) {
+        let path = match self {
+            Source::Local(_) => only.as_str(),
+            Source::Remote { .. } => only.split(['?', '#']).next().unwrap_or(&only),
+        };
+        match hub::shard_position(path) {
             Some((_, index, total)) if total > 1 => bail!(
                 "{} is part {index} of {total} of a split model, and the other parts were not \
                  found with it.\n\
-                 For what this part alone holds:  sift inspect {only}",
-                self.label()
+                 For what this part alone holds:  sift inspect {}",
+                shown(&label),
+                pasteable(&only)
             ),
             _ => Ok(()),
         }
@@ -486,12 +656,32 @@ impl Source {
     /// How to describe this source to a human.
     pub fn label(&self) -> String {
         match self {
-            Source::Local(paths) => paths
+            Source::Local(set) => set
+                .paths
                 .first()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             Source::Remote { label, .. } => label.clone(),
         }
+    }
+}
+
+/// A model reference as a command to paste takes it, or a word to fill in when it cannot
+/// be written: a URL with a secret in it is not printed, and some names no quoting saves.
+pub fn pasteable(reference: &str) -> String {
+    let whole = redact_url(reference) == reference;
+    shell_arg(reference)
+        .filter(|_| whole)
+        .unwrap_or_else(|| "<the same reference>".to_string())
+}
+
+/// What a plain URL is called: its file name, without the query that may be its password.
+fn url_label(url: &str) -> String {
+    let clean = redact_url(url);
+    let path = clean.split(['?', '#']).next().unwrap_or(&clean);
+    match path.rsplit('/').next() {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => clean,
     }
 }
 
@@ -512,22 +702,112 @@ fn parts_of(
         .map(|m| m.parts)
 }
 
-/// Every part of the split model a local file belongs to, found beside it; the file
-/// alone when it is not a shard or its set is not all there.
-fn local_parts(path: &Path) -> Vec<PathBuf> {
-    let alone = || vec![path.to_path_buf()];
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return alone();
+/// A model an index in a local folder describes.
+pub struct LocalIndex {
+    /// The path the model would have as one file.
+    pub base: PathBuf,
+    /// The files it names that are here, in order.
+    pub found: Vec<PathBuf>,
+    /// Why the model is not whole, when files it names are not here.
+    pub incomplete: Option<String>,
+}
+
+/// Every safetensors index in `dir`, or why it could not be read.
+///
+/// `hf download` puts the index beside the weights, and it is the only thing that says
+/// which files make the model when they are not numbered.
+pub fn local_indexes(dir: &Path) -> Vec<Result<LocalIndex, String>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    paths.retain(|p| p.to_string_lossy().ends_with(".safetensors.index.json"));
+    paths.sort();
+    paths.iter().filter_map(|p| local_index(dir, p)).collect()
+}
+
+/// One index of [`local_indexes`]; `None` when it names no file, or none that is here, as
+/// an index left over from another conversion does.
+fn local_index(dir: &Path, path: &Path) -> Option<Result<LocalIndex, String>> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let read = std::fs::read(path).map_err(|e| e.to_string());
+    let index = match read.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+        Ok(json) => hub::index_parts("", &json),
+        Err(e) => {
+            return Some(Err(format!(
+                "{}, which says what files the model is made of, could not be read: {e}",
+                shown(&name)
+            )))
+        }
     };
-    if hub::shard_position(name).is_none() {
-        return alone();
+    let (found, missing): (Vec<&String>, Vec<&String>) = index.iter().partition(|part| {
+        // A path out of the folder is not a part of the model in it.
+        let inside = Path::new(part)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        inside && dir.join(part).is_file()
+    });
+    if found.is_empty() {
+        return None;
     }
+    let incomplete = missing.first().map(|first| {
+        format!(
+            "{} names {} files and {} of them {} not here, {} for one",
+            shown(&name),
+            index.len(),
+            missing.len(),
+            if missing.len() == 1 { "is" } else { "are" },
+            shown(first)
+        )
+    });
+    Some(Ok(LocalIndex {
+        base: dir.join(name.trim_end_matches(".index.json")),
+        found: found.iter().map(|p| dir.join(p)).collect(),
+        incomplete,
+    }))
+}
+
+/// Every part of the split model a local file belongs to, found beside it; the file
+/// alone when it is not a part or its set is not all there.
+///
+/// An index beside the file decides, as it does for a repo; the `-0000x-of-0000N` in file
+/// names is for the models that have none.
+fn local_parts(path: &Path) -> LocalSet {
+    let alone = |incomplete| LocalSet {
+        paths: vec![path.to_path_buf()],
+        incomplete,
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return alone(None);
+    };
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
+    let mut doubt = None;
+    if name.ends_with(".safetensors") {
+        let mut claims = Vec::new();
+        for index in local_indexes(dir) {
+            match index {
+                Ok(i) if i.found.contains(&dir.join(name)) => claims.push(i),
+                Ok(_) => {}
+                Err(why) => doubt = Some(why),
+            }
+        }
+        if let Some(whole) = claims.iter().find(|i| i.incomplete.is_none()) {
+            return LocalSet {
+                paths: whole.found.clone(),
+                incomplete: None,
+            };
+        }
+        if let Some(part) = claims.into_iter().next() {
+            return alone(part.incomplete);
+        }
+    }
+    if hub::shard_position(name).is_none() {
+        return alone(doubt);
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return alone();
+        return alone(doubt);
     };
     let files: Vec<RepoFile> = entries
         .flatten()
@@ -535,8 +815,11 @@ fn local_parts(path: &Path) -> Vec<PathBuf> {
         .map(|path| RepoFile { path, size: None })
         .collect();
     match parts_of(&files, &[], name) {
-        Some(parts) => parts.into_iter().map(|p| path.with_file_name(p)).collect(),
-        None => alone(),
+        Some(parts) => LocalSet {
+            paths: parts.into_iter().map(|p| path.with_file_name(p)).collect(),
+            incomplete: doubt,
+        },
+        None => alone(doubt),
     }
 }
 
@@ -558,12 +841,13 @@ fn directory_hint(dir: &Path) -> String {
     weights.sort();
     match weights.first() {
         Some(first) => format!(
-            "{} is a directory; pass one of its weight files, e.g.\n  {first}",
-            dir.display()
+            "{} is a directory; pass one of its weight files, e.g.\n  {}",
+            shown(&dir.to_string_lossy()),
+            pasteable(first)
         ),
         None => format!(
             "{} is a directory with no .gguf or .safetensors file in it",
-            dir.display()
+            shown(&dir.to_string_lossy())
         ),
     }
 }
@@ -588,7 +872,7 @@ fn pick<'a>(models: &'a [Model], quant: Option<&str>) -> Result<&'a Model> {
     let labels = || {
         models
             .iter()
-            .map(|m| m.label.as_str())
+            .map(|m| shown(&m.label))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -626,18 +910,20 @@ fn pick<'a>(models: &'a [Model], quant: Option<&str>) -> Result<&'a Model> {
     match matches.as_slice() {
         [one] => Ok(one),
         [] => bail!(
-            "no file matching quantization `{want}`. Available: {}",
+            "no file matching quantization `{}`. Available: {}",
+            shown(want),
             labels()
         ),
         several => bail!(
-            "`{want}` matches {}; name one",
+            "`{}` matches {}; name one",
+            shown(want),
             several
                 .iter()
                 .map(
                     |m| if several.iter().filter(|o| o.label == m.label).count() > 1 {
-                        m.path.as_str()
+                        shown(&m.path)
                     } else {
-                        m.label.as_str()
+                        shown(&m.label)
                     }
                 )
                 .collect::<Vec<_>>()

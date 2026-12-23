@@ -17,8 +17,9 @@
 //!   directory would report a pile of hashes, so the manifests are read instead and each
 //!   model's weights layer is followed to its blob.
 
+use crate::output::shown;
 use anyhow::Result;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,24 @@ pub struct LocalModel {
     pub incomplete: Option<String>,
 }
 
+/// What a search of this machine yields.
+#[derive(Default)]
+pub struct Found {
+    pub models: Vec<LocalModel>,
+    /// Places that exist and could not be read, with the reason. Models in them are not
+    /// listed, so without these the list would pass for the whole of it.
+    pub unread: Vec<(PathBuf, String)>,
+}
+
+impl Found {
+    /// Note a place that could not be read. One that is not there is no loss.
+    fn note(&mut self, path: &Path, e: &std::io::Error) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            self.unread.push((path.to_path_buf(), e.to_string()));
+        }
+    }
+}
+
 /// The user's home directory: `HOME`, or `USERPROFILE` on Windows.
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -48,31 +67,39 @@ fn home_dir() -> Option<PathBuf> {
 ///
 /// Missing directories are not an error: most machines have one or two of these engines,
 /// and an absent library is the normal case rather than a failure.
-pub fn discover() -> Vec<LocalModel> {
+pub fn discover() -> Found {
+    let mut found = Found::default();
     let Some(home) = home_dir() else {
-        return Vec::new();
+        let why = "HOME is not set, so no library can be found".to_string();
+        found.unread.push((PathBuf::from("~"), why));
+        return found;
     };
 
-    let mut found = Vec::new();
     for (source, dir) in [
         ("LM Studio", lmstudio_models_dir(&home)),
         ("colibri", home.join(".colibri/models")),
         ("sift", home.join(".sift/models")),
     ] {
-        found.extend(collect_weights(&dir, source));
+        let models = collect_weights(&dir, source, &mut found);
+        found.models.extend(models);
     }
-    found.extend(hf_cache_models(&hf_cache_dir(
+    let cache = hf_cache_dir(
         &home,
         std::env::var_os("HF_HUB_CACHE"),
         std::env::var_os("HUGGINGFACE_HUB_CACHE"),
         std::env::var_os("HF_HOME"),
         std::env::var_os("XDG_CACHE_HOME"),
-    )));
-    if let Some(dir) = ollama_models_dir(&home) {
-        found.extend(ollama_models(&dir));
+    );
+    let models = hf_cache_models(&cache, &mut found);
+    found.models.extend(models);
+    if let Some(dir) = ollama_models_dir(&home, &mut found) {
+        let models = ollama_models(&dir, &mut found);
+        found.models.extend(models);
     }
 
-    found.sort_by(|a, b| a.source.cmp(b.source).then(a.name.cmp(&b.name)));
+    found
+        .models
+        .sort_by(|a, b| a.source.cmp(b.source).then(a.name.cmp(&b.name)));
     found
 }
 
@@ -125,10 +152,14 @@ fn hf_cache_dir(
 /// ones share blobs with it, and a file that did not change is one file on disk. A
 /// safetensors file is listed only when its `config.json` names a generating architecture,
 /// since image models, encoders and voices are cached here too.
-fn hf_cache_models(root: &Path) -> Vec<LocalModel> {
+fn hf_cache_models(root: &Path, unread: &mut Found) -> Vec<LocalModel> {
     let mut out = Vec::new();
-    let Ok(repos) = std::fs::read_dir(root) else {
-        return out;
+    let repos = match std::fs::read_dir(root) {
+        Ok(repos) => repos,
+        Err(e) => {
+            unread.note(root, &e);
+            return out;
+        }
     };
     for repo in repos.flatten() {
         let dir = repo.file_name().to_string_lossy().into_owned();
@@ -149,7 +180,7 @@ fn hf_cache_models(root: &Path) -> Vec<LocalModel> {
             continue;
         };
         let id = PathBuf::from_iter(id.split("--"));
-        for mut model in collect_weights(&snapshot, "HF cache") {
+        for mut model in collect_weights(&snapshot, "HF cache", unread) {
             if model.paths.first().is_some_and(|p| generates(p)) {
                 model.name = id.join(&model.name).to_string_lossy().into_owned();
                 out.push(model);
@@ -176,7 +207,7 @@ fn generates(path: &Path) -> bool {
 
 /// Ollama's model store: `OLLAMA_MODELS`, the user's `~/.ollama/models`, or the system
 /// service's `/usr/share/ollama/.ollama/models` that Linux packages install.
-fn ollama_models_dir(home: &Path) -> Option<PathBuf> {
+fn ollama_models_dir(home: &Path, unread: &mut Found) -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OLLAMA_MODELS").map(PathBuf::from) {
         return Some(dir);
     }
@@ -185,7 +216,14 @@ fn ollama_models_dir(home: &Path) -> Option<PathBuf> {
         PathBuf::from("/usr/share/ollama/.ollama/models"),
     ]
     .into_iter()
-    .find(|d| d.join("manifests").is_dir())
+    .find(|d| match std::fs::metadata(d.join("manifests")) {
+        Ok(m) => m.is_dir(),
+        // The system service keeps its store to itself on some Linux distributions.
+        Err(e) => {
+            unread.note(d, &e);
+            false
+        }
+    })
 }
 
 /// Every weight file under `root`, grouped into models.
@@ -193,10 +231,58 @@ fn ollama_models_dir(home: &Path) -> Option<PathBuf> {
 /// Symlinks are followed — LM Studio users link models in from other disks — with a depth
 /// bound and a set of canonical paths visited, so a link loop cannot hang the tool and a
 /// file linked twice is listed once.
-fn collect_weights(root: &Path, source: &'static str) -> Vec<LocalModel> {
+fn collect_weights(root: &Path, source: &'static str, unread: &mut Found) -> Vec<LocalModel> {
     let mut files: Vec<(PathBuf, u64)> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    walk(root, 0, &mut seen, &mut files);
+    walk(root, 0, &mut seen, &mut files, unread);
+
+    let display = |p: &Path| {
+        p.strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .to_string()
+    };
+
+    // A safetensors index names the files of its model, whatever they are called, so the
+    // files it claims are one model before any name is looked at.
+    let mut out = Vec::new();
+    let is_safetensors = |p: &Path| p.extension().is_some_and(|e| e == "safetensors");
+    let dirs: BTreeSet<PathBuf> = files
+        .iter()
+        .filter(|(p, _)| is_safetensors(p))
+        .filter_map(|(p, _)| p.parent().map(Path::to_path_buf))
+        .collect();
+    let mut doubts: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for dir in dirs {
+        for index in crate::source::local_indexes(&dir) {
+            let index = match index {
+                Ok(index) => index,
+                Err(why) => {
+                    doubts.insert(dir.clone(), why);
+                    continue;
+                }
+            };
+            let before = files.len();
+            files.retain(|(p, _)| !index.found.contains(p));
+            // Claimed by another index already, or listed where its links point.
+            if files.len() == before {
+                continue;
+            }
+            let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+            out.push(LocalModel {
+                source,
+                name: display(&index.base),
+                size_bytes: index.found.iter().map(size).sum(),
+                paths: index.found,
+                aliases: Vec::new(),
+                incomplete: index.incomplete,
+            });
+        }
+    }
+    let doubt = |p: &Path| {
+        let why = doubts.get(p.parent()?)?;
+        is_safetensors(p).then(|| why.clone())
+    };
 
     // Split models — `Model-00001-of-00003.gguf`, `model-00001-of-00002.safetensors` — are
     // one model each. Grouped on their directory and base name, so two quantizations in
@@ -214,23 +300,14 @@ fn collect_weights(root: &Path, source: &'static str) -> Vec<LocalModel> {
         }
     }
 
-    let display = |p: &Path| {
-        p.strip_prefix(root)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .to_string()
-    };
-    let mut out: Vec<LocalModel> = whole
-        .into_iter()
-        .map(|(path, size)| LocalModel {
-            source,
-            name: display(&path),
-            paths: vec![path],
-            size_bytes: size,
-            aliases: Vec::new(),
-            incomplete: None,
-        })
-        .collect();
+    out.extend(whole.into_iter().map(|(path, size)| LocalModel {
+        source,
+        name: display(&path),
+        incomplete: doubt(&path),
+        paths: vec![path],
+        size_bytes: size,
+        aliases: Vec::new(),
+    }));
     for (base, mut parts) in groups {
         parts.sort_by_key(|p| p.0);
         let expected = parts.iter().map(|p| p.1).max().unwrap_or(0);
@@ -250,6 +327,7 @@ fn collect_weights(root: &Path, source: &'static str) -> Vec<LocalModel> {
                 parts.len()
             )
         });
+        let incomplete = incomplete.or_else(|| doubt(&base));
         out.push(LocalModel {
             source,
             name: display(&base),
@@ -262,27 +340,36 @@ fn collect_weights(root: &Path, source: &'static str) -> Vec<LocalModel> {
     out
 }
 
-fn walk(dir: &Path, depth: u32, seen: &mut HashSet<PathBuf>, out: &mut Vec<(PathBuf, u64)>) {
+fn walk(
+    dir: &Path,
+    depth: u32,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<(PathBuf, u64)>,
+    unread: &mut Found,
+) {
     if depth > 8 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return unread.note(dir, &e),
     };
     for entry in entries.flatten() {
         let path = entry.path();
         // `fs::metadata` follows symlinks; `DirEntry::metadata` would describe the link.
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let Ok(canonical) = std::fs::canonicalize(&path) else {
-            continue;
+        let found = std::fs::metadata(&path).and_then(|m| Ok((m, std::fs::canonicalize(&path)?)));
+        let (meta, canonical) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                unread.note(&path, &e);
+                continue;
+            }
         };
         if !seen.insert(canonical) {
             continue;
         }
         if meta.is_dir() {
-            walk(&path, depth + 1, seen, out);
+            walk(&path, depth + 1, seen, out, unread);
             continue;
         }
         // MLX models ship as safetensors and live in the same libraries, so a scan for
@@ -329,21 +416,31 @@ fn ollama_name(parts: &[String]) -> Option<String> {
 /// names the media type, so the model layer can be picked out and given its real name.
 /// Several tags can point at one blob (`qwen3:latest` and `qwen3:8b`); that is one model
 /// on disk, listed once with its other names alongside.
-fn ollama_models(root: &Path) -> Vec<LocalModel> {
+fn ollama_models(root: &Path, unread: &mut Found) -> Vec<LocalModel> {
     let manifests = root.join("manifests");
     let blobs = root.join("blobs");
 
     let mut files = Vec::new();
-    collect_files(&manifests, 0, &mut files);
+    collect_files(&manifests, 0, &mut files, unread);
     files.sort();
 
     let mut by_blob: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     for manifest in files {
-        let Ok(text) = std::fs::read_to_string(&manifest) else {
+        // `.DS_Store` and its like are not manifests.
+        if manifest
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        {
             continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
+        }
+        let read = std::fs::read(&manifest)
+            .and_then(|text| Ok(serde_json::from_slice::<serde_json::Value>(&text)?));
+        let json = match read {
+            Ok(json) => json,
+            Err(e) => {
+                unread.note(&manifest, &e);
+                continue;
+            }
         };
         let Some(digest) = json["layers"].as_array().and_then(|ls| {
             ls.iter()
@@ -369,34 +466,37 @@ fn ollama_models(root: &Path) -> Vec<LocalModel> {
 
     by_blob
         .into_iter()
-        .filter_map(|(blob, mut names)| {
-            let size = std::fs::metadata(&blob).ok()?.len();
+        .map(|(blob, mut names)| {
+            let size = std::fs::metadata(&blob).map(|m| m.len());
             names.sort();
             let name = names.remove(0);
-            Some(LocalModel {
+            LocalModel {
                 source: "Ollama",
                 name,
-                paths: vec![blob],
-                size_bytes: size,
+                size_bytes: *size.as_ref().unwrap_or(&0),
                 aliases: names,
-                incomplete: None,
-            })
+                incomplete: size
+                    .err()
+                    .map(|e| format!("its weights are not in the store: {e}")),
+                paths: vec![blob],
+            }
         })
         .collect()
 }
 
 /// Collect every regular file under a directory, depth-bounded.
-fn collect_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+fn collect_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>, unread: &mut Found) {
     if depth > 8 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return unread.note(dir, &e),
     };
     for entry in entries.flatten() {
         let path = entry.path();
         match std::fs::metadata(&path) {
-            Ok(m) if m.is_dir() => collect_files(&path, depth + 1, out),
+            Ok(m) if m.is_dir() => collect_files(&path, depth + 1, out, unread),
             Ok(_) => out.push(path),
             Err(_) => continue,
         }
@@ -458,58 +558,17 @@ pub fn evaluate(
     rows.into_iter().map(|(_, r)| r).collect()
 }
 
-/// What reading a local model's files yields.
-struct Read {
-    shape: sift_core::model::ModelShape,
-    format: sift_core::engine::Format,
-    /// The GGUF declares a pooling type, which only embedding models carry.
-    pooling: bool,
-}
-
-/// [`read_local`], for a model that is all there.
-fn read_whole(m: &LocalModel) -> Result<Read> {
-    match &m.incomplete {
-        Some(why) => anyhow::bail!("{why}"),
-        None => read_local(m),
-    }
-}
-
-/// A local model's shape and format, read from its files.
-fn read_local(m: &LocalModel) -> Result<Read> {
-    use sift_core::model;
-    let first = m.paths.first().ok_or_else(|| anyhow::anyhow!("no files"))?;
-    if first.extension().is_some_and(|e| e == "safetensors") {
-        let mut parts = Vec::with_capacity(m.paths.len());
-        for p in &m.paths {
-            let mut f = std::fs::File::open(p)?;
-            parts.push(model::Safetensors::parse(&mut f)?);
+/// Read a model that is all there. One that is not is told so in [`LocalModel::incomplete`].
+fn read_whole(m: &mut LocalModel) -> Result<crate::source::Loaded> {
+    if m.incomplete.is_none() {
+        let loaded = crate::source::read_local(&m.paths)?;
+        match loaded.problem {
+            // Found in the headers: a renamed shard, a download that stopped.
+            Some(why) => m.incomplete = Some(why),
+            None => return Ok(loaded),
         }
-        // The architecture lives in the config.json beside the weights; without one the
-        // KV cache goes uncounted rather than guessed.
-        let config = crate::source::local_config(first);
-        let format = sift_core::engine::format_of(&first.to_string_lossy(), config.as_ref());
-        return Ok(Read {
-            shape: model::safetensors::model_shape(parts, config.as_ref()),
-            format,
-            pooling: false,
-        });
     }
-    // Ollama blobs are not all GGUF, and a corrupt file is a real possibility; the error
-    // becomes the row rather than a silent omission. `Gguf::open` buffers, so the header's
-    // thousands of small reads are not thousands of syscalls.
-    let parts = m
-        .paths
-        .iter()
-        .map(model::Gguf::open)
-        .collect::<Result<Vec<_>, _>>()?;
-    let shape = model::ModelShape::sharded(&parts).ok_or_else(|| anyhow::anyhow!("no parts"))?;
-    Ok(Read {
-        shape,
-        format: sift_core::engine::Format::Gguf,
-        pooling: parts
-            .first()
-            .is_some_and(|g| g.arch_value("pooling_type").is_some()),
-    })
+    anyhow::bail!("{}", m.incomplete.as_deref().unwrap_or_default())
 }
 
 /// Whether a model encodes rather than generates.
@@ -526,7 +585,7 @@ fn is_embedding(shape: &sift_core::model::ModelShape, name: &str, pooling: bool)
 }
 
 fn evaluate_one(
-    m: LocalModel,
+    mut m: LocalModel,
     mem_bytes_per_sec: f64,
     usable_ram: u64,
     context_tokens: u64,
@@ -534,14 +593,17 @@ fn evaluate_one(
     use sift_core::engine::Regime;
     use sift_core::model;
 
-    let Read {
+    let crate::source::Loaded {
         shape,
         format,
-        pooling,
-    } = match read_whole(&m) {
+        gguf,
+        ..
+    } = match read_whole(&mut m) {
         Ok(r) => r,
         Err(e) => return errored(m, format!("{e:#}")),
     };
+    // Only embedding models declare a pooling type.
+    let pooling = gguf.is_some_and(|g| g.arch_value("pooling_type").is_some());
     let embedding = is_embedding(&shape, &m.name, pooling);
 
     let (traffic, moe) = model::token_traffic(&shape);
@@ -591,8 +653,21 @@ fn errored(model: LocalModel, why: String) -> Row {
     }
 }
 
+/// Whether every place and every file could be read.
+///
+/// A model that is known to be incomplete is an answer, not a gap in the list.
+pub fn is_complete(rows: &[Row], unread: &[(PathBuf, String)]) -> bool {
+    let unreadable = |r: &Row| r.error.is_some() && r.model.incomplete.is_none();
+    unread.is_empty() && !rows.iter().any(unreadable)
+}
+
 /// Print the table.
-pub fn report(rows: &[Row], context_tokens: u64, json: bool) -> Result<()> {
+pub fn report(
+    rows: &[Row],
+    unread: &[(PathBuf, String)],
+    context_tokens: u64,
+    json: bool,
+) -> Result<()> {
     if json {
         let items: Vec<_> = rows
             .iter()
@@ -615,6 +690,9 @@ pub fn report(rows: &[Row], context_tokens: u64, json: bool) -> Result<()> {
                     "dropped_tensors": r.dropped_tensors,
                     "estimated_tokens_per_sec": r.est_tok_s,
                     "error": r.error,
+                    // Why this is not a whole model. With `error` and without this, the
+                    // file could not be read at all.
+                    "incomplete": r.model.incomplete,
                 })
             })
             .collect();
@@ -622,12 +700,25 @@ pub fn report(rows: &[Row], context_tokens: u64, json: bool) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "context_tokens": context_tokens,
+                // False when a file or a folder could not be read, so that the list is
+                // short of what is here.
+                "complete": is_complete(rows, unread),
+                "unread": unread.iter().map(|(path, why)| serde_json::json!({
+                    "path": path.display().to_string(),
+                    "reason": why,
+                })).collect::<Vec<_>>(),
                 "models": items,
             }))?
         );
         return Ok(());
     }
 
+    for (path, why) in unread {
+        println!(
+            "  could not read {}: {why}\n  models in it are not listed.\n",
+            shown(&path.to_string_lossy())
+        );
+    }
     if rows.is_empty() {
         println!("no local models found.");
         println!("  Looked in LM Studio's model folder, Ollama's store, the HuggingFace cache,");
@@ -643,15 +734,16 @@ pub fn report(rows: &[Row], context_tokens: u64, json: bool) -> Result<()> {
     for r in rows {
         if let Some(e) = &r.error {
             println!(
-                "  {:<12} {:<44} {:>6.2} GB   {}: {e}",
+                "  {:<12} {:<44} {:>6.2} GB   {}: {}",
                 r.model.source,
-                truncate(&r.model.name, 44),
+                truncate(&shown(&r.model.name), 44),
                 r.model.size_bytes as f64 / 1e9,
                 if r.model.incomplete.is_some() {
                     "incomplete"
                 } else {
                     "unreadable"
                 },
+                shown(e),
             );
             continue;
         }
@@ -669,12 +761,13 @@ pub fn report(rows: &[Row], context_tokens: u64, json: bool) -> Result<()> {
             notes.push(format!("{} unsized tensors", r.dropped_tensors));
         }
         if !r.model.aliases.is_empty() {
-            notes.push(format!("also {}", r.model.aliases.join(", ")));
+            let aliases = r.model.aliases.join(", ");
+            notes.push(format!("also {}", shown(&aliases)));
         }
         println!(
             "  {:<12} {:<44} {:>6.2} GB {:>7} {:>6} {:>10}  {}",
             r.model.source,
-            truncate(&r.model.name, 44),
+            truncate(&shown(&r.model.name), 44),
             r.model.size_bytes as f64 / 1e9,
             match r.regime {
                 Some(sift_core::engine::Regime::Fits) => "yes",
@@ -784,7 +877,7 @@ mod tests {
             "sha256:aa",
         );
         write_manifest(d.path(), "registry.ollama.ai/library/qwen3/8b", "sha256:aa");
-        let models = ollama_models(d.path());
+        let models = ollama_models(d.path(), &mut Found::default());
         assert_eq!(models.len(), 1, "one blob on disk is one model");
         assert_eq!(models[0].name, "qwen3:8b");
         assert_eq!(models[0].aliases, ["qwen3:latest"]);
@@ -804,7 +897,7 @@ mod tests {
         ] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
-        let mut models = collect_weights(d.path(), "LM Studio");
+        let mut models = collect_weights(d.path(), "LM Studio", &mut Found::default());
         models.sort_by(|a, b| a.name.cmp(&b.name));
         let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
         // Names are paths relative to the library, in the platform's own separator.
@@ -828,7 +921,12 @@ mod tests {
         for f in ["M-Q8_0-00001-of-00003.gguf", "M-Q8_0-00003-of-00003.gguf"] {
             std::fs::write(d.path().join(f), b"x").unwrap();
         }
-        let rows = evaluate(collect_weights(d.path(), "LM Studio"), 1e11, 1 << 34, 4096);
+        let rows = evaluate(
+            collect_weights(d.path(), "LM Studio", &mut Found::default()),
+            1e11,
+            1 << 34,
+            4096,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].regime, None);
         assert_eq!(rows[0].est_tok_s, None);
@@ -865,7 +963,7 @@ mod tests {
         file("models--org--image/snapshots/eee/unet.safetensors", "x");
         file("datasets--org--set/snapshots/fff/data.gguf", "x");
 
-        let mut names: Vec<String> = hf_cache_models(d.path())
+        let mut names: Vec<String> = hf_cache_models(d.path(), &mut Found::default())
             .into_iter()
             .map(|m| m.name.replace('\\', "/"))
             .collect();
@@ -914,7 +1012,7 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.path(), d.path().join("again")).unwrap();
         // And a loop, which must not hang the walk.
         std::os::unix::fs::symlink(d.path(), d.path().join("loop")).unwrap();
-        let models = collect_weights(d.path(), "LM Studio");
+        let models = collect_weights(d.path(), "LM Studio", &mut Found::default());
         assert_eq!(
             models.len(),
             1,

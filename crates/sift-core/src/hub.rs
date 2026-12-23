@@ -300,33 +300,77 @@ pub fn index_parts(index_path: &str, index: &serde_json::Value) -> Vec<String> {
     parts
 }
 
-/// Fetch every safetensors index a listing holds, as [`group_models`] takes them.
+/// The safetensors indexes of a repo, read or not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Indexes {
+    /// Each index with the files it names, as [`group_models`] takes them.
+    pub read: Vec<(String, Vec<String>)>,
+    /// Each index that could not be read, with the reason.
+    pub unread: Vec<(String, String)>,
+}
+
+impl Indexes {
+    /// Why nobody can say whether the safetensors file at `path` is a whole model, when an
+    /// index beside it could not be read.
+    ///
+    /// Such a file may be one of many: only the index knew.
+    pub fn doubt(&self, path: &str) -> Option<String> {
+        let dir = |p: &str| p.rsplit_once('/').map(|(d, _)| d.to_string());
+        let (index, why) = self
+            .unread
+            .iter()
+            .find(|(index, _)| path.ends_with(".safetensors") && dir(index) == dir(path))?;
+        Some(format!(
+            "{index}, which says what files the model is made of, could not be read: {why}"
+        ))
+    }
+}
+
+/// Fetch every safetensors index a listing holds.
 ///
 /// One small document per multi-file model, fetched only for repos that hold safetensors.
-/// An index that cannot be read is left out, and its files fall back to name grouping.
 pub fn fetch_indexes(
     repo: &str,
     revision: &str,
     indexes: &[String],
     files: &[RepoFile],
-) -> Vec<(String, Vec<String>)> {
+) -> Indexes {
+    let mut out = Indexes::default();
     if !files.iter().any(RepoFile::is_safetensors) {
-        return Vec::new();
+        return out;
     }
-    indexes
-        .iter()
-        .filter_map(|path| {
-            let url = crate::model::hf_url_at(repo, revision, path);
-            let out = crate::http::Curl::new(&url, ["-L", "--fail", "--max-time", "20"])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-            Some((path.clone(), index_parts(path, &json)))
-        })
-        .collect()
+    for path in indexes {
+        let index = fetch_small(repo, revision, path).and_then(|body| {
+            serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| HubError::Parse {
+                repo: repo.to_string(),
+                detail: e.to_string(),
+            })
+        });
+        match index {
+            Ok(json) => out.read.push((path.clone(), index_parts(path, &json))),
+            Err(e) => out.unread.push((path.clone(), e.to_string())),
+        }
+    }
+    out
+}
+
+/// Fetch a small file of a repo whole.
+fn fetch_small(repo: &str, revision: &str, path: &str) -> Result<Vec<u8>, HubError> {
+    let url = crate::model::hf_url_at(repo, revision, path);
+    let curl = crate::http::Curl::new(&url, ["-L", "--fail", "--max-time", "20"]);
+    let authenticated = curl.authenticated();
+    let out = curl.output()?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if failed_status(&stderr) == Some(404) {
+        return Err(HubError::Missing(path.to_string()));
+    }
+    Err(HubError::Request {
+        repo: repo.to_string(),
+        detail: describe_curl_failure(&stderr, authenticated),
+    })
 }
 
 /// Whether a hyphen-separated filename part names a quantization.
@@ -366,6 +410,8 @@ pub enum HubError {
     Parse { repo: String, detail: String },
     #[error("`{0}` has no .gguf or .safetensors files")]
     NoWeights(String),
+    #[error("no `{0}` in this repo")]
+    Missing(String),
 }
 
 /// What a repo offers at one revision.
@@ -464,11 +510,7 @@ pub fn list_weights(repo: &str, revision: Option<&str>) -> Result<Listing, HubEr
 /// do about the second.
 fn describe_curl_failure(stderr: &str, authenticated: bool) -> String {
     let stderr = stderr.trim();
-    let status = stderr
-        .rsplit_once("returned error: ")
-        .and_then(|(_, tail)| tail.split_whitespace().next())
-        .and_then(|code| code.parse::<u16>().ok());
-    match status {
+    match failed_status(stderr) {
         Some(code) => match crate::http::refusal_hint(code, authenticated) {
             Some(hint) => format!("{hint} (HTTP {code})"),
             None => format!("HuggingFace answered HTTP {code}"),
@@ -480,22 +522,43 @@ fn describe_curl_failure(stderr: &str, authenticated: bool) -> String {
     }
 }
 
+/// The HTTP status in the text `curl --fail` leaves on stderr.
+fn failed_status(stderr: &str) -> Option<u16> {
+    let (_, tail) = stderr.rsplit_once("returned error: ")?;
+    tail.split_whitespace().next()?.parse().ok()
+}
+
 /// Fetch a repo's `config.json`, which safetensors needs and GGUF does not.
 ///
 /// Absence is not an error: plenty of repos omit it, and the honest consequence is that
-/// the KV cache goes uncounted and the caller says so. Returns the parsed document and how
-/// many bytes crossed the network to get it, so callers that report their traffic can
+/// the KV cache goes uncounted and the caller says so. A request that failed is one, since
+/// the config that is there would have changed the answer. Returns the parsed document and
+/// how many bytes crossed the network to get it, so callers that report their traffic can
 /// count it.
-pub fn fetch_config(repo: &str, revision: &str) -> Option<(serde_json::Value, u64)> {
-    let url = crate::model::hf_url_at(repo, revision, "config.json");
-    let out = crate::http::Curl::new(&url, ["-L", "--fail", "--max-time", "20"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+pub fn fetch_config(
+    repo: &str,
+    revision: &str,
+) -> Result<Option<(serde_json::Value, u64)>, HubError> {
+    match fetch_small(repo, revision, "config.json") {
+        Ok(body) => Ok(serde_json::from_slice(&body)
+            .ok()
+            .map(|config| (config, body.len() as u64))),
+        Err(HubError::Missing(_)) => Ok(None),
+        Err(e) => Err(e),
     }
-    let value = serde_json::from_slice(&out.stdout).ok()?;
-    Some((value, out.stdout.len() as u64))
+}
+
+/// Whether `repo` can be a repo at all: `org/name`, in the characters the hub allows.
+///
+/// It goes into URLs and into a command to paste, so nothing else is let through.
+pub fn is_repo_id(repo: &str) -> bool {
+    let part = |p: &str| {
+        p.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    repo.split_once('/')
+        .is_some_and(|(org, name)| part(org) && part(name))
 }
 
 /// The hub API URL that lists `repo` at `revision`.
@@ -696,6 +759,43 @@ mod tests {
         assert!(parse_hub_url("https://huggingface.co/o/r").is_none());
         assert!(parse_hub_url("https://huggingface.co/o/r/tree/main/x.gguf").is_none());
         assert!(parse_hub_url("https://example.com/o/r/blob/main/x.gguf").is_none());
+    }
+
+    #[test]
+    fn a_file_beside_an_unread_index_is_not_known_to_be_whole() {
+        let indexes = Indexes {
+            read: Vec::new(),
+            unread: vec![(
+                "sub/model.safetensors.index.json".into(),
+                "timed out".into(),
+            )],
+        };
+        assert!(indexes
+            .doubt("sub/a.safetensors")
+            .unwrap()
+            .contains("timed out"));
+        assert_eq!(indexes.doubt("a.safetensors"), None, "another directory");
+        assert_eq!(indexes.doubt("sub/a.gguf"), None, "a GGUF has no index");
+    }
+
+    #[test]
+    fn a_repo_is_named_in_the_characters_the_hub_allows() {
+        for good in ["unsloth/Qwen3-30B-A3B-GGUF", "01-ai/Yi_1.5", "o/_x"] {
+            assert!(is_repo_id(good), "{good}");
+        }
+        for bad in [
+            "o/r;id",
+            "o/$(id)",
+            "-o/r",
+            "o/..",
+            "o/r?x",
+            "o",
+            "o/",
+            "o/a/b",
+            "o/r\u{1b}",
+        ] {
+            assert!(!is_repo_id(bad), "{bad}");
+        }
     }
 
     #[test]

@@ -45,6 +45,14 @@ pub enum SafetensorsError {
     Empty,
     #[error("tensor `{0}` has a shape or offsets that overflow a 64-bit size")]
     Overflow(String),
+    #[error("tensor `{0}` has no valid shape and data offsets")]
+    Malformed(String),
+    #[error("tensor `{name}` reserves {reserved} bytes and its shape needs {needed}")]
+    Mismatch {
+        name: String,
+        reserved: u64,
+        needed: u64,
+    },
 }
 
 /// A parsed safetensors header. No payload is read.
@@ -55,6 +63,10 @@ pub struct Safetensors {
     pub dtypes: Vec<String>,
     /// Total bytes the tensors occupy.
     pub total_bytes: u64,
+    /// First byte of each tensor within the data, in the same order as `tensors`.
+    starts: Vec<u64>,
+    /// Where the data begins in the file.
+    data_offset: u64,
 }
 
 impl Safetensors {
@@ -85,6 +97,7 @@ impl Safetensors {
 
         let mut tensors = Vec::with_capacity(obj.len());
         let mut dtypes = Vec::with_capacity(obj.len());
+        let mut starts = Vec::with_capacity(obj.len());
         let mut total_bytes = 0u64;
 
         for (name, spec) in obj {
@@ -92,31 +105,41 @@ impl Safetensors {
             if name == "__metadata__" {
                 continue;
             }
-            let Some(offsets) = spec["data_offsets"].as_array() else {
-                continue;
+            // An entry that cannot be read is not skipped: the rest would pass for a
+            // smaller model.
+            let numbers = |key: &str| -> Option<Vec<u64>> {
+                spec[key].as_array()?.iter().map(|v| v.as_u64()).collect()
             };
-            let (Some(start), Some(end)) = (
-                offsets.first().and_then(serde_json::Value::as_u64),
-                offsets.get(1).and_then(serde_json::Value::as_u64),
-            ) else {
-                continue;
+            let (Some(dims), Some(&[start, end])) =
+                (numbers("shape"), numbers("data_offsets").as_deref())
+            else {
+                return Err(SafetensorsError::Malformed(name.clone()));
             };
-
-            let dims: Vec<u64> = spec["shape"]
-                .as_array()
-                .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
-                .unwrap_or_default();
 
             // Size comes from the offsets, never from dtype x element count. The offsets
             // are what the file actually reserves, and they are right for a quantization
             // this code has never heard of.
-            let size_bytes = end.saturating_sub(start);
+            let size_bytes = end
+                .checked_sub(start)
+                .ok_or_else(|| SafetensorsError::Malformed(name.clone()))?;
             let overflow = || SafetensorsError::Overflow(name.clone());
             total_bytes = total_bytes.checked_add(size_bytes).ok_or_else(overflow)?;
             let n_elems = dims
                 .iter()
                 .try_fold(1u64, |a, &d| a.checked_mul(d))
                 .ok_or_else(overflow)?;
+            // For the types whose width is no question, the two must agree.
+            let dtype = spec["dtype"].as_str().unwrap_or_default();
+            if let Some(width) = byte_width(dtype) {
+                let needed = n_elems.checked_mul(width).ok_or_else(overflow)?;
+                if needed != size_bytes {
+                    return Err(SafetensorsError::Mismatch {
+                        name: name.clone(),
+                        reserved: size_bytes,
+                        needed,
+                    });
+                }
+            }
 
             tensors.push(TensorEntry {
                 name: name.clone(),
@@ -124,7 +147,8 @@ impl Safetensors {
                 dims,
                 size_bytes,
             });
-            dtypes.push(spec["dtype"].as_str().unwrap_or_default().to_string());
+            dtypes.push(dtype.to_string());
+            starts.push(start);
         }
 
         if tensors.is_empty() {
@@ -134,7 +158,31 @@ impl Safetensors {
             tensors,
             dtypes,
             total_bytes,
+            starts,
+            data_offset: 8 + header_len,
         })
+    }
+
+    /// Why a file of `file_len` bytes cannot hold what this header declares, if it cannot.
+    pub fn defect(&self, file_len: u64) -> Option<String> {
+        let spans = self
+            .tensors
+            .iter()
+            .zip(&self.starts)
+            .map(|(t, &start)| (t.name.as_str(), start, start + t.size_bytes))
+            .collect();
+        super::span_defect(spans, file_len.saturating_sub(self.data_offset))
+    }
+}
+
+/// Bytes per element of the types every version of the format has had.
+fn byte_width(dtype: &str) -> Option<u64> {
+    match dtype {
+        "BOOL" | "U8" | "I8" => Some(1),
+        "U16" | "I16" | "F16" | "BF16" => Some(2),
+        "U32" | "I32" | "F32" => Some(4),
+        "U64" | "I64" | "F64" => Some(8),
+        _ => None,
     }
 }
 
@@ -517,6 +565,41 @@ mod tests {
             Safetensors::parse(&mut f).expect_err("must reject"),
             SafetensorsError::Overflow(_)
         ));
+    }
+
+    #[test]
+    fn a_header_that_contradicts_itself_or_its_file_is_not_a_model() {
+        let tensor = |shape: &str, offsets: &str| {
+            format!(r#"{{"dtype":"F32","shape":{shape},"data_offsets":{offsets}}}"#)
+        };
+        // Skipped until now, which left the rest as a smaller model, or read as zero bytes.
+        for (bad, says) in [
+            (tensor("[4]", "[16,0]"), "no valid shape"),
+            (tensor("[4]", "[0]"), "no valid shape"),
+            (tensor("[-4]", "[0,16]"), "no valid shape"),
+            (
+                r#"{"dtype":"F32","shape":[4]}"#.to_string(),
+                "no valid shape",
+            ),
+            (tensor("[1]", "[0,4294967296]"), "its shape needs 4"),
+        ] {
+            let header = format!(r#"{{"ok":{},"bad":{bad}}}"#, tensor("[1]", "[0,4]"));
+            let err = Safetensors::parse(&mut file_with(&header)).expect_err(&bad);
+            assert!(err.to_string().contains(says), "{err}");
+        }
+
+        let header = format!(
+            r#"{{"a":{},"b":{}}}"#,
+            tensor("[1]", "[0,4]"),
+            tensor("[2]", "[4,12]")
+        );
+        let st = Safetensors::parse(&mut file_with(&header)).expect("parse");
+        let whole = 8 + header.len() as u64 + 12;
+        assert_eq!(st.defect(whole), None);
+        assert!(st.defect(whole - 1).unwrap().contains("cut short"));
+        let shared = header.replace("[4,12]", "[0,8]");
+        let st = Safetensors::parse(&mut file_with(&shared)).expect("parse");
+        assert!(st.defect(whole).unwrap().contains("overlap"));
     }
 
     #[test]
