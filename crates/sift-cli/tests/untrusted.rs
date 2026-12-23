@@ -53,7 +53,13 @@ fn sift(home: &Path) -> Command {
     cmd
 }
 
+/// Run one command at a time: `fit`, `ls`, `route` and `doctor` each fill half a gigabyte to
+/// measure the memory, and the tests of this file run at once.
 fn run(cmd: &mut Command) -> Ran {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let out = cmd.output().unwrap();
     Ran {
         code: out.status.code(),
