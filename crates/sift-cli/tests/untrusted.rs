@@ -671,6 +671,21 @@ fn route_sizes_a_model_as_ls_does() {
     );
 }
 
+#[test]
+fn inspect_says_that_a_file_is_one_part_by_its_name() {
+    let name = "model-00001-of-00002.safetensors";
+    let (home, dir) = library(&[(name, safetensors(&TENSORS)), ("config.json", config())]);
+    let ran = run(sift(home.path())
+        .args(["inspect", "--json"])
+        .arg(dir.join(name)));
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    let problem = ran.json()["problem"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(problem.contains("part 1 of 2"), "{ran:?}");
+}
+
 /// HuggingFace, played by a server on this machine.
 ///
 /// A `curl` found first in `PATH` sends what is meant for the hub to that server, writes

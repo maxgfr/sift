@@ -529,6 +529,13 @@ impl Source {
         let mut loaded = self.read_files()?;
         if let Some(why) = self.incomplete() {
             loaded.problem = Some(why.clone());
+        } else if loaded.problem.is_none() {
+            loaded.problem = self.lone_part().map(|(index, total, _)| {
+                format!(
+                    "its name says it is part {index} of {total} of a split model, and the \
+                     other parts were not found with it"
+                )
+            });
         }
         Ok(loaded)
     }
@@ -635,30 +642,36 @@ impl Source {
         if let Some(why) = self.incomplete() {
             bail!("{} is not a whole model: {why}", shown(&label));
         }
-        let only = match self {
-            Source::Local(set) => match set.paths.as_slice() {
-                [p] => p.to_string_lossy().into_owned(),
-                _ => return Ok(()),
-            },
-            Source::Remote { urls, .. } => match urls.as_slice() {
-                [u] => u.clone(),
-                _ => return Ok(()),
-            },
-        };
-        let path = match self {
-            Source::Local(_) => only.as_str(),
-            Source::Remote { .. } => only.split(['?', '#']).next().unwrap_or(&only),
-        };
-        match hub::shard_position(path) {
-            Some((_, index, total)) if total > 1 => bail!(
+        match self.lone_part() {
+            Some((index, total, only)) => bail!(
                 "{} is part {index} of {total} of a split model, and the other parts were not \
                  found with it.\n\
                  For what this part alone holds:  sift inspect {}",
                 shown(&label),
                 pasteable(&only)
             ),
-            _ => Ok(()),
+            None => Ok(()),
         }
+    }
+
+    /// The one file this source holds, when its name says it is part `index` of `total`.
+    fn lone_part(&self) -> Option<(u32, u32, String)> {
+        let only = match self {
+            Source::Local(set) => match set.paths.as_slice() {
+                [p] => p.to_string_lossy().into_owned(),
+                _ => return None,
+            },
+            Source::Remote { urls, .. } => match urls.as_slice() {
+                [u] => u.clone(),
+                _ => return None,
+            },
+        };
+        let path = match self {
+            Source::Local(_) => only.as_str(),
+            Source::Remote { .. } => only.split(['?', '#']).next().unwrap_or(&only),
+        };
+        let (_, index, total) = hub::shard_position(path).filter(|&(_, _, total)| total > 1)?;
+        Some((index, total, only))
     }
 
     /// How to describe this source to a human.
