@@ -32,7 +32,7 @@
 //! where the estimator said 46. See [`crate::fit::MOE_EFFICIENCY`].
 
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub mod lmstudio;
 pub mod ollama;
@@ -101,25 +101,45 @@ fn log_path() -> Option<PathBuf> {
 /// Best effort. A measurement that was taken and printed should not be lost to an error
 /// message about a log file, but a silent failure would be worse — the caller is told.
 pub fn record(runs: &[Run], recorded_at: u64) -> Result<PathBuf> {
-    use std::io::Write;
-
     let path = log_path().context("HOME is not set, so there is nowhere to record results")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    append(&path, runs, recorded_at)?;
+    Ok(path)
+}
+
+/// Add one line per run to the log at `path`.
+fn append(path: &Path, runs: &[Run], recorded_at: u64) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
     let mut f = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
-        .open(&path)?;
+        .open(path)?;
 
+    let mut lines = String::new();
+    // A line that an interrupted run or a full disk cut short would swallow the first of
+    // these.
+    if f.metadata()?.len() > 0 {
+        let mut last = [0];
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+        if last != *b"\n" {
+            lines.push('\n');
+        }
+    }
     for r in runs {
         let mut line = serde_json::to_value(r)?;
         // Seconds since the epoch, as a number: a string had to be parsed back before two
         // records could be compared.
         line["recorded_at"] = serde_json::json!(recorded_at);
-        writeln!(f, "{line}")?;
+        lines += &format!("{line}\n");
     }
-    Ok(path)
+    // In one write, so that two benches at once do not mix their lines.
+    f.write_all(lines.as_bytes())?;
+    Ok(())
 }
 
 /// Pick an engine to drive.
@@ -191,6 +211,23 @@ mod tests {
     fn no_runs_yields_no_median_rather_than_zero() {
         // Returning 0.0 would read as "measured, and it was slow".
         assert_eq!(median_tps(&[]), None);
+    }
+
+    #[test]
+    fn a_line_cut_short_does_not_swallow_the_next_run() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("bench.jsonl");
+        append(&log, &[run(10.0)], 1).unwrap();
+        let whole = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, format!("{whole}{{\"model\":")).unwrap();
+        append(&log, &[run(20.0), run(30.0)], 2).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let read: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(read.len(), 3, "{text}");
+        assert_eq!(read[1]["tokens_per_sec"], 20.0, "{text}");
     }
 
     #[test]
