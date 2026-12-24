@@ -657,6 +657,20 @@ fn a_gguf_is_one_whatever_its_folder_and_its_model_are_called() {
     assert_eq!(ran.json()["format"], "gguf", "{ran:?}");
 }
 
+#[test]
+fn route_sizes_a_model_as_ls_does() {
+    let (home, dir) = library(&[("m.gguf", gguf(None))]);
+    let listed = run(sift(home.path()).args(["ls", "--json"])).json();
+    let ran = run(sift(home.path())
+        .args(["route", "--json"])
+        .arg(dir.join("m.gguf")));
+    assert_eq!(
+        ran.json()["size_bytes"],
+        listed["models"][0]["size_bytes"],
+        "{ran:?}"
+    );
+}
+
 /// HuggingFace, played by a server on this machine.
 ///
 /// A `curl` found first in `PATH` sends what is meant for the hub to that server, writes

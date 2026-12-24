@@ -618,11 +618,11 @@ fn cmd_route(src: &Source, context_tokens: u64, json: bool) -> Result<()> {
     // Route on the actual format. mlx-lm reads safetensors and llama.cpp does not, so
     // assuming GGUF here would recommend an engine that cannot open the file.
     let format = loaded.format;
-    // Tensors this build cannot size still have to fit: the files' own length counts them.
-    let size = match loaded.file_bytes {
-        Some(n) if shape.dropped_tensors > 0 => n,
-        _ => shape.total_tensor_bytes(),
-    };
+    // The files' own length, as `fit` and `ls` count it: it holds the tokenizer, and tensors
+    // this build cannot size.
+    let size = loaded
+        .file_bytes
+        .unwrap_or_else(|| shape.total_tensor_bytes());
     // Route on weights plus the KV cache, as `fit` does. Routing on the file alone sent a
     // model to an in-memory engine that `fit` had just said does not fit at this context.
     let kv = model::infer_kv_shape(&shape).map(|k| k.bytes_at(context_tokens, model::KV_F16_BYTES));
