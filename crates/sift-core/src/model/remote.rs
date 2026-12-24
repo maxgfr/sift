@@ -347,10 +347,19 @@ impl RemoteFile {
         // different files, so start over rather than splice them.
         if let (Some(old), Some(new)) = (&self.etag, &res.etag) {
             if old != new {
-                self.buf.clear();
+                let old = std::mem::take(&mut self.buf);
+                let read = self.pos.min(start) as usize;
                 self.etag = None;
                 self.total = None;
-                return self.fetch_from_start(want);
+                self.fetch_from_start(want)?;
+                // What the reader already took from the old file cannot be taken back.
+                if self.buf.get(..read) != old.get(..read) {
+                    return Err(io::Error::other(format!(
+                        "fetching {}: the file changed while it was being read; run this again",
+                        self.shown()
+                    )));
+                }
+                return Ok(());
             }
         }
         self.accept(res, start, want - 1, false)
@@ -889,6 +898,28 @@ mod tests {
         let log = fake.log.lock().unwrap();
         assert_eq!(log[1].0, 1000, "tail request");
         assert_eq!(log[2].0, 0, "etag changed, so the prefix was fetched again");
+    }
+
+    #[test]
+    fn remote_two_versions_of_a_file_are_not_read_as_one() {
+        /// Answers the first request from one version and the others from the next.
+        struct Replaced(Fake, Fake);
+        impl Fetch for Replaced {
+            fn range(&self, u: &str, s: u64, e: u64, v: Option<&str>) -> io::Result<Fetched> {
+                let first = self.0.log.lock().unwrap().is_empty();
+                match first {
+                    true => self.0.range(u, s, e, v),
+                    false => self.1.range(u, s, e, v),
+                }
+            }
+        }
+        let mut new = Fake::new(vec![7; 4000]);
+        *new.etag.get_mut().unwrap() = "\"v2\"".into();
+        let both = Replaced(Fake::new(bytes(4000)), new);
+        let mut f = RemoteFile::with_fetcher("u", Box::new(both), None).with_initial_fetch(1000);
+        f.read_exact(&mut [0u8; 1000]).expect("first read");
+        let err = f.read_exact(&mut [0u8; 500]).expect_err("two files");
+        assert!(err.to_string().contains("changed while"), "{err}");
     }
 
     #[test]
