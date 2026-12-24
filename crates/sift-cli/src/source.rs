@@ -551,22 +551,17 @@ impl Source {
                 revision,
                 ..
             } if safetensors => {
-                let mut parts = Vec::with_capacity(urls.len());
-                let mut ends = Vec::with_capacity(urls.len());
-                let mut file_bytes = Some(0);
-                let mut header = 0;
-                for url in urls {
-                    let mut f = RemoteFile::new(url.clone()).with_initial_fetch(8);
+                let read = each_part(urls, |_, url| {
+                    let mut f = RemoteFile::new(url).with_initial_fetch(8);
                     let part = Safetensors::parse(&mut f).with_context(|| reading(url))?;
                     f.persist();
-                    ends.push(match f.total_size() {
-                        Some(n) => part.defect(n),
-                        None => Some(NO_SIZE.to_string()),
-                    });
-                    file_bytes = file_bytes.zip(f.total_size()).map(|(a, b)| a + b);
-                    parts.push(part);
-                    header += f.bytes_fetched();
-                }
+                    let end = f.total_size().map(|n| part.defect(n));
+                    Ok(Part::of(part, end, &f))
+                })?;
+                let file_bytes = read.iter().map(|p| p.size).sum();
+                let header = read.iter().map(|p| p.fetched).sum();
+                let (parts, ends): (Vec<_>, Vec<_>) =
+                    read.into_iter().map(|p| (p.header, p.defect)).unzip();
                 // Counted, but separately from the header: "nothing was downloaded" is a
                 // claim that should include every request made to back it, and a 660-byte
                 // config must not turn a revalidated header into "0.00 MiB of the model
@@ -594,26 +589,21 @@ impl Source {
                 })
             }
             Source::Remote { urls, .. } => {
-                let mut parts = Vec::with_capacity(urls.len());
-                let mut ends = Vec::with_capacity(urls.len());
-                let mut file_bytes = Some(0);
-                let mut header = 0;
-                for (i, url) in urls.iter().enumerate() {
-                    let mut f = RemoteFile::new(url.clone());
+                let read = each_part(urls, |i, url| {
+                    let mut f = RemoteFile::new(url);
                     // Only the first part of a split model carries the tokenizer.
                     if i > 0 {
                         f = f.with_initial_fetch(64 << 10);
                     }
                     let part = Gguf::parse(&mut f).with_context(|| reading(url))?;
                     f.persist();
-                    ends.push(match f.total_size() {
-                        Some(n) => part.defect(n),
-                        None => Some(NO_SIZE.to_string()),
-                    });
-                    file_bytes = file_bytes.zip(f.total_size()).map(|(a, b)| a + b);
-                    parts.push(part);
-                    header += f.bytes_fetched();
-                }
+                    let end = f.total_size().map(|n| part.defect(n));
+                    Ok(Part::of(part, end, &f))
+                })?;
+                let file_bytes = read.iter().map(|p| p.size).sum();
+                let header = read.iter().map(|p| p.fetched).sum();
+                let (parts, ends): (Vec<_>, Vec<_>) =
+                    read.into_iter().map(|p| (p.header, p.defect)).unzip();
                 let shape = sift_core::model::ModelShape::sharded(&parts)
                     .context("a model with no parts")?;
                 Ok(Loaded {
@@ -683,6 +673,60 @@ impl Source {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             Source::Remote { label, .. } => label.clone(),
+        }
+    }
+}
+
+/// Read every part of a remote model, eight at a time as `fit` does, and return them in
+/// order. The error is the first part's that has one, as when they are read in turn.
+fn each_part<T: Send + Sync>(
+    urls: &[String],
+    read: impl Fn(usize, &str) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let slots: Vec<std::sync::OnceLock<Result<T>>> =
+        urls.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..urls.len().min(8) {
+            scope.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(url) = urls.get(i) else { return };
+                    let part = read(i, url);
+                    if part.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    let _ = slots[i].set(part);
+                }
+            });
+        }
+    });
+    // Parts are taken in order, so one that was not read comes after the one that failed.
+    slots
+        .into_iter()
+        .map_while(std::sync::OnceLock::into_inner)
+        .collect()
+}
+
+/// One part of a remote model, read.
+struct Part<T> {
+    header: T,
+    /// Why the file is not the whole of what its header declares, if it is not.
+    defect: Option<String>,
+    size: Option<u64>,
+    fetched: u64,
+}
+
+impl<T> Part<T> {
+    /// `defect` is `None` when the server did not say how long the file is.
+    fn of(header: T, defect: Option<Option<String>>, file: &RemoteFile) -> Self {
+        Part {
+            header,
+            defect: defect.unwrap_or_else(|| Some(NO_SIZE.to_string())),
+            size: file.total_size(),
+            fetched: file.bytes_fetched(),
         }
     }
 }
