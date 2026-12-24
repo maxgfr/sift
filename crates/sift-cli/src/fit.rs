@@ -648,7 +648,8 @@ fn plan_units(whole: &[hub::RepoFile], sets: &[hub::ShardSet]) -> (Vec<Unit>, Ve
 /// An `--include` pattern matching every part of a multi-file model, and nothing else.
 ///
 /// The set's own name gives it when its parts follow the `-0000x-of-0000N` convention.
-/// Parts an index named however their publisher liked get the longest prefix they share.
+/// Parts an index named however their publisher liked get the longest prefix they share,
+/// or are named one by one when they share none.
 fn download_glob(base_path: &str, parts: &[String]) -> Option<String> {
     if let [only] = parts {
         return file_arg(only);
@@ -679,21 +680,32 @@ fn download_glob(base_path: &str, parts: &[String]) -> Option<String> {
             .sum();
         common = common.min(shared);
     }
+    let prefix = &first[..common];
+    // Nothing in common but a folder: the pattern would take every checkpoint in it.
+    if prefix.is_empty() || prefix.ends_with('/') {
+        return file_args(parts);
+    }
     let ext = std::path::Path::new(first)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    include_arg(&first[..common], &ext)
+    include_arg(prefix, &ext)
 }
 
 /// One file as an argument of `hf download`, quoted for a shell.
 fn file_arg(path: &str) -> Option<String> {
-    let arg = shell_arg(path)?;
+    file_args(&[path.to_string()])
+}
+
+/// Files as arguments of `hf download`, each quoted for a shell.
+fn file_args(paths: &[String]) -> Option<String> {
+    let args: Option<Vec<String>> = paths.iter().map(|p| shell_arg(p)).collect();
+    let args = args?.join(" ");
     // `--local-dir=….gguf` is a file name too; after `--` it is not an option.
-    Some(if path.starts_with('-') {
-        format!("-- {arg}")
+    Some(if paths.iter().any(|p| p.starts_with('-')) {
+        format!("-- {args}")
     } else {
-        arg
+        args
     })
 }
 
@@ -1718,6 +1730,27 @@ mod sweep_tests {
         assert_eq!(
             download_glob("model.safetensors", &parts).as_deref(),
             Some("--include \"第*.safetensors\"")
+        );
+    }
+
+    #[test]
+    fn parts_with_nothing_in_common_are_downloaded_by_name() {
+        // `*.safetensors` would fetch every other checkpoint of the repo too.
+        let glob = |parts: &[&str]| {
+            let parts: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+            download_glob("model.safetensors", &parts)
+        };
+        assert_eq!(
+            glob(&["first.safetensors", "second.safetensors"]).as_deref(),
+            Some("first.safetensors second.safetensors")
+        );
+        assert_eq!(
+            glob(&["bf16/a.safetensors", "bf16/b.safetensors"]).as_deref(),
+            Some("bf16/a.safetensors bf16/b.safetensors")
+        );
+        assert_eq!(
+            glob(&["-a.safetensors", "b.safetensors"]).as_deref(),
+            Some("-- -a.safetensors b.safetensors")
         );
     }
 
