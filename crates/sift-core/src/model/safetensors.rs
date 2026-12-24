@@ -362,6 +362,16 @@ pub fn packing(config: &serde_json::Value) -> Option<Packing> {
     }
 }
 
+/// The bits of one MLX tensor whose width is not the checkpoint's own.
+///
+/// `mlx_lm` lists them beside the default, under the name of the module:
+/// `"quantization": {"bits": 4, "model.embed_tokens": {"bits": 8}}`.
+fn own_bits(config: &serde_json::Value, module: &str) -> Option<u64> {
+    config["quantization"][module]["bits"]
+        .as_u64()
+        .filter(|b| (1..=16).contains(b))
+}
+
 /// Whether `config.json` describes an MLX checkpoint.
 ///
 /// `mlx_lm.convert` writes a top-level `quantization` block; transformers never does.
@@ -391,7 +401,12 @@ fn int_width(dtype: &str) -> Option<u64> {
 /// Returns `false` when an integer tensor is left that no recognised scheme explains
 /// (bitsandbytes, or MXFP4 with no config to say so). Bits per weight is then unknown,
 /// and saying so beats inventing one.
-fn unpack(tensors: &mut [TensorEntry], dtypes: &[String], packing: Option<Packing>) -> bool {
+fn unpack(
+    tensors: &mut [TensorEntry],
+    dtypes: &[String],
+    config: Option<&serde_json::Value>,
+) -> bool {
+    let packing = config.and_then(packing);
     use std::collections::HashMap;
     let index: HashMap<String, usize> = tensors
         .iter()
@@ -473,7 +488,11 @@ fn unpack(tensors: &mut [TensorEntry], dtypes: &[String], packing: Option<Packin
         } else if packed[i] {
             let width = int_width(&dtypes[i]).unwrap_or(32);
             t.n_elems = match packing {
-                Some(Packing::Bits(bits)) => t.n_elems.saturating_mul(width) / bits,
+                Some(Packing::Bits(bits)) => {
+                    let module = t.name.strip_suffix(".weight");
+                    let own = module.and_then(|m| own_bits(config?, m));
+                    t.n_elems.saturating_mul(width) / own.unwrap_or(bits)
+                }
                 Some(Packing::Mxfp4) => t.n_elems.saturating_mul(width / 4),
                 None => t.n_elems,
             };
@@ -498,7 +517,7 @@ pub fn model_shape(parts: Vec<Safetensors>, config: Option<&serde_json::Value>) 
         tensors.extend(p.tensors);
         dtypes.extend(p.dtypes);
     }
-    let understood = unpack(&mut tensors, &dtypes, config.and_then(packing));
+    let understood = unpack(&mut tensors, &dtypes, config);
     let facts = config.map(facts_from_config).unwrap_or_default();
     ModelShape {
         precision_unknown: !understood,
@@ -841,6 +860,24 @@ mod tests {
         assert_eq!(shape.total_parameters(), 9728 * 2560, "logical weights");
         let bpw = shape.bits_per_weight().expect("known");
         assert!((bpw - 4.5).abs() < 1e-9, "{bpw}");
+    }
+
+    #[test]
+    fn an_mlx_tensor_with_a_width_of_its_own_is_counted_at_that_width() {
+        // `mlx_lm.convert --quant-predicate mixed_3_6` and gpt-oss conversions.
+        let st = header(&[
+            ("model.layers.0.a.weight", "U32", &[64, 8], 64 * 8 * 4),
+            ("model.layers.0.a.scales", "F16", &[64, 1], 128),
+            ("model.layers.1.a.weight", "U32", &[64, 16], 64 * 16 * 4),
+            ("model.layers.1.a.scales", "F16", &[64, 1], 128),
+        ]);
+        let cfg = serde_json::json!({"quantization": {
+            "group_size": 64, "bits": 4,
+            "model.layers.0.norm": false,
+            "model.layers.1.a": {"group_size": 64, "bits": 8},
+        }});
+        let shape = model_shape(vec![st], Some(&cfg));
+        assert_eq!(shape.total_parameters(), 64 * 64 * 2);
     }
 
     #[test]
