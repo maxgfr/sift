@@ -75,6 +75,9 @@ pub fn discover() -> Found {
         return found;
     };
 
+    if let Err(why) = lmstudio_settings(&home) {
+        found.unread.push((home.join(LMSTUDIO_SETTINGS), why));
+    }
     for (source, dir) in [
         ("LM Studio", lmstudio_models_dir(&home)),
         ("colibri", home.join(".colibri/models")),
@@ -103,13 +106,29 @@ pub fn discover() -> Found {
     found
 }
 
+const LMSTUDIO_SETTINGS: &str = ".lmstudio/settings.json";
+
+/// LM Studio's settings, when it has some, or why they could not be read.
+fn lmstudio_settings(home: &Path) -> Result<Option<serde_json::Value>, String> {
+    let unread = |e: &dyn std::fmt::Display| {
+        format!("it names LM Studio's model folder and could not be read: {e}")
+    };
+    match std::fs::read(home.join(LMSTUDIO_SETTINGS)) {
+        Ok(text) => serde_json::from_slice(&text)
+            .map(Some)
+            .map_err(|e| unread(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unread(&e)),
+    }
+}
+
 /// LM Studio's model folder: the one its settings name, else the default.
 ///
 /// The folder can be moved in LM Studio's settings, which record it as `downloadsFolder`.
 fn lmstudio_models_dir(home: &Path) -> PathBuf {
-    std::fs::read(home.join(".lmstudio/settings.json"))
+    lmstudio_settings(home)
         .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .flatten()
         .and_then(|v| v["downloadsFolder"].as_str().map(PathBuf::from))
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| home.join(".lmstudio/models"))

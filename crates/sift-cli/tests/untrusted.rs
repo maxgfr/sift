@@ -704,6 +704,20 @@ fn an_index_with_every_file_wins_over_one_that_misses_some() {
     assert_eq!(models[0]["regime"], "fits", "{listed}");
 }
 
+#[test]
+fn lm_studio_settings_that_cannot_be_read_make_the_list_partial() {
+    let (home, _) = library(&[("m.gguf", gguf(None))]);
+    let settings = home.path().join(".lmstudio/settings.json");
+    std::fs::create_dir(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "{").unwrap();
+    let ran = run(sift(home.path()).args(["ls", "--json"]));
+    let listed = ran.json();
+    assert_eq!(listed["complete"], false, "{listed}");
+    let path = listed["unread"][0]["path"].as_str().unwrap();
+    assert!(path.ends_with("settings.json"), "{listed}");
+    assert_eq!(ran.code, Some(3), "{ran:?}");
+}
+
 /// HuggingFace, played by a server on this machine.
 ///
 /// A `curl` found first in `PATH` sends what is meant for the hub to that server, writes
