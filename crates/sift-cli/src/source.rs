@@ -214,7 +214,7 @@ pub fn read_local(paths: &[PathBuf]) -> Result<Loaded> {
     let reading = |p: &Path| format!("reading {}", shown(&p.to_string_lossy()));
     let file_bytes = Some(lengths.iter().sum());
 
-    if first.to_string_lossy().contains(".safetensors") {
+    if sift_core::engine::is_safetensors(&first.to_string_lossy()) {
         let mut parts = Vec::with_capacity(paths.len());
         for p in paths {
             let mut f = std::fs::File::open(p).with_context(|| reading(p))?;
@@ -495,16 +495,14 @@ impl Source {
     }
 
     /// Whether this source names safetensors rather than GGUF.
-    ///
-    /// Matched anywhere in the name, since a signed CDN URL carries its query string after
-    /// the filename.
     fn is_safetensors(&self) -> bool {
+        use sift_core::engine::is_safetensors;
         match self {
             Source::Local(set) => set
                 .paths
                 .iter()
-                .any(|p| p.to_string_lossy().contains(".safetensors")),
-            Source::Remote { urls, .. } => urls.iter().any(|u| u.contains(".safetensors")),
+                .any(|p| is_safetensors(&p.to_string_lossy())),
+            Source::Remote { urls, .. } => urls.iter().any(|u| is_safetensors(u)),
         }
     }
 

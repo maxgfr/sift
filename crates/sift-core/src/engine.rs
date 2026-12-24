@@ -35,7 +35,7 @@ pub enum Format {
 /// Studio's MLX runtime and nowhere else. Names are matched anywhere rather than only at
 /// the end, because a signed CDN URL carries its query string after the filename.
 pub fn format_of(name: &str, config: Option<&serde_json::Value>) -> Format {
-    if !name.contains(".safetensors") {
+    if !is_safetensors(name) {
         return Format::Gguf;
     }
     if config.is_some_and(crate::model::safetensors::is_mlx) {
@@ -43,6 +43,24 @@ pub fn format_of(name: &str, config: Option<&serde_json::Value>) -> Format {
     } else {
         Format::Safetensors
     }
+}
+
+/// Whether a path or URL names a safetensors file rather than a GGUF.
+///
+/// The folders of a path say nothing, and neither does the middle of a name that ends in
+/// `.gguf`: converters write `model.safetensors.Q4_K_M.gguf`.
+pub fn is_safetensors(name: &str) -> bool {
+    let is_url = name.contains("://");
+    let path = match name.split_once(['?', '#']) {
+        Some((path, _)) if is_url => path,
+        _ => name,
+    };
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if file.ends_with(".gguf") {
+        return false;
+    }
+    // A signed URL may carry the file's name in its query alone.
+    file.contains(".safetensors") || (is_url && name.contains(".safetensors"))
 }
 
 /// The architecture a `config.json` describes, as transformers names it (`model_type`).

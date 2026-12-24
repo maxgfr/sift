@@ -640,6 +640,23 @@ fn a_closed_stderr_does_not_abort() {
     assert_eq!(child.wait().unwrap().code(), Some(141));
 }
 
+#[test]
+fn a_gguf_is_one_whatever_its_folder_and_its_model_are_called() {
+    let (home, dir) = library(&[("model.safetensors.Q4_K_M.gguf", gguf(None))]);
+    let folder = dir.join("m.safetensors-gguf");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("m.gguf"), gguf(None)).unwrap();
+    let ran = run(sift(home.path()).args(["ls", "--json"]));
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    for row in ran.json()["models"].as_array().unwrap() {
+        assert_eq!(row["format"], "gguf", "{row}");
+    }
+    let ran = run(sift(home.path())
+        .args(["inspect", "--json"])
+        .arg(folder.join("m.gguf")));
+    assert_eq!(ran.json()["format"], "gguf", "{ran:?}");
+}
+
 /// HuggingFace, played by a server on this machine.
 ///
 /// A `curl` found first in `PATH` sends what is meant for the hub to that server, writes
