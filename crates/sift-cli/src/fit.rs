@@ -929,19 +929,40 @@ fn route_candidate_on(
 /// Shared by both output paths so the human table and the JSON document can never
 /// disagree about which quantization to download.
 pub fn recommended(cands: &[Candidate]) -> Option<&Candidate> {
-    cands
-        .iter()
-        .filter(|c| c.regime != Regime::Oversized)
-        .max_by_key(|c| c.rank())
+    recommended_on(engine::Host::current(), cands)
+}
+
+/// [`recommended`] for an explicit host.
+fn recommended_on(host: engine::Host, cands: &[Candidate]) -> Option<&Candidate> {
+    choice(host, cands).into_iter().max_by_key(|c| c.rank())
+}
+
+/// The candidates to choose from: those that fit and that some engine runs on `host`, or
+/// all that fit when no engine runs any of them.
+///
+/// Off a Mac most safetensors checkpoints have no engine, and a repo can hold a GGUF of the
+/// same model beside one.
+fn choice(host: engine::Host, cands: &[Candidate]) -> Vec<&Candidate> {
+    let fits = || cands.iter().filter(|c| c.regime != Regime::Oversized);
+    let runs = |c: &&Candidate| {
+        let model_type = c.model_type.as_deref();
+        engine::ENGINES
+            .iter()
+            .any(|e| e.runs(c.format, host, model_type))
+    };
+    let runnable: Vec<_> = fits().filter(runs).collect();
+    match runnable.is_empty() {
+        true => fits().collect(),
+        false => runnable,
+    }
 }
 
 /// Why `best` was recommended over the others that fit, in one line. `None` when there was
 /// no choice to make, or nothing known to explain it with.
 fn why(best: &Candidate, cands: &[Candidate]) -> Option<String> {
     let bpw = best.bits_per_weight?;
-    let finer = cands
-        .iter()
-        .filter(|c| c.regime != Regime::Oversized)
+    let finer = choice(engine::Host::current(), cands)
+        .into_iter()
         .filter(|c| c.bits_per_weight.is_some_and(|b| b > bpw))
         .max_by_key(|c| {
             let bits = (c.bits_per_weight.unwrap_or(0.0) * 1000.0) as u64;
@@ -962,9 +983,16 @@ fn why(best: &Candidate, cands: &[Candidate]) -> Option<String> {
             shown(&c.label),
             tok_s(c)
         )),
-        None if cands.len() > 1 => Some(format!(
-            "the most precise that fits: {bpw:.2} bits per weight, {speed}"
-        )),
+        None if cands.len() > 1 => {
+            // A finer one that fits was left out of the choice.
+            let left_out = cands.iter().any(|c| {
+                c.regime != Regime::Oversized && c.bits_per_weight.is_some_and(|b| b > bpw)
+            });
+            let runs = if left_out { " and has an engine here" } else { "" };
+            Some(format!(
+                "the most precise that fits{runs}: {bpw:.2} bits per weight, {speed}"
+            ))
+        }
         None => None,
     }
 }
@@ -1239,6 +1267,8 @@ pub fn report(
                 if !rec.installed {
                     println!("    not installed: {}", e.install);
                 }
+            } else {
+                println!("    engine     none: {}", rec.reason);
             }
             // Say it out loud when the best available option is a damaged one. The user is
             // about to spend an hour downloading it, and "it fits" is not the same claim
@@ -1479,7 +1509,7 @@ mod tests {
         cands.iter().map(|c| c.label.as_str()).collect()
     }
 
-    fn three_quants() -> Vec<Candidate> {
+    pub fn three_quants() -> Vec<Candidate> {
         vec![
             candidate("Q4_K_M", 18.0, Some(4.8), Regime::Fits),
             candidate("Q4_K_S", 17.0, Some(4.5), Regime::Fits),
@@ -1935,6 +1965,23 @@ mod format_tests {
             "recommended {} which cannot read safetensors",
             chosen.name
         );
+    }
+
+    #[test]
+    fn a_checkpoint_no_engine_runs_here_does_not_beat_one_that_runs() {
+        let mut cands = super::tests::three_quants();
+        cands.truncate(1);
+        let mut checkpoint = super::tests::three_quants().remove(0);
+        checkpoint.path = "model.safetensors".into();
+        checkpoint.bits_per_weight = Some(16.0);
+        checkpoint.format = Format::Safetensors;
+        checkpoint.model_type = Some("gemma3_text".into());
+        cands.push(checkpoint);
+        let on = |host| recommended_on(host, &cands).unwrap().format;
+        assert_eq!(on(engine::Host::Other), Format::Gguf);
+        assert_eq!(on(engine::Host::AppleSilicon), Format::Safetensors);
+        // With nothing else, it is still the best there is.
+        assert!(recommended_on(engine::Host::Other, &cands[1..]).is_some());
     }
 
     #[test]
