@@ -62,21 +62,35 @@ fn dir_from(no_cache: Option<OsString>, home: Option<OsString>) -> Option<PathBu
 ///
 /// FNV-1a rather than `DefaultHasher`, whose output is explicitly not stable across Rust
 /// releases — a cache keyed on it would silently miss everything after a toolchain upgrade.
-/// A collision cannot serve the wrong file: [`Cache::load`] checks the URL recorded beside
-/// the body, and the ETag decides whether the bytes are current.
+/// A collision cannot serve the wrong file: [`Cache::load`] checks the URL and the
+/// [`second_key`] recorded beside the body, and the ETag decides whether the bytes are
+/// current.
 ///
 /// The query is hashed, since `?file=a` and `?file=b` are two files. Credentials are left
 /// out: they do not name a file, and a short password could be guessed back from its hash.
 fn key(url: &str) -> String {
+    fnv(without_credentials(url).bytes())
+}
+
+/// Another hash of what [`key`] hashes, read backwards, for the sidecar: the URL recorded
+/// there has no query, so it cannot tell two queries of one [`key`] apart.
+fn second_key(url: &str) -> String {
+    fnv(without_credentials(url).bytes().rev())
+}
+
+fn without_credentials(url: &str) -> String {
     let bare = url.split_once("://").and_then(|(scheme, rest)| {
         let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
         let at = authority.rfind('@')?;
         Some(format!("{scheme}://{}", &rest[at + 1..]))
     });
-    let url = bare.as_deref().unwrap_or(url);
+    bare.unwrap_or_else(|| url.to_string())
+}
+
+fn fnv(bytes: impl Iterator<Item = u8>) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in url.as_bytes() {
-        h ^= *b as u64;
+    for b in bytes {
+        h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{h:016x}")
@@ -129,7 +143,17 @@ impl Cache {
         let (body_path, meta_path) = self.paths(url);
         let meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&meta_path).ok()?).ok()?;
-        if meta["url"].as_str() != Some(redact_url(url).as_str()) {
+        let shown = redact_url(url);
+        if meta["url"].as_str() != Some(shown.as_str()) {
+            return None;
+        }
+        // Versions up to 0.10 recorded no second key. Their entry is known to be this file
+        // when the URL was recorded whole.
+        let same = match meta["key2"].as_str() {
+            Some(k) => k == second_key(url),
+            None => shown == url,
+        };
+        if !same {
             return None;
         }
         let etag = meta["etag"].as_str()?.to_string();
@@ -166,6 +190,7 @@ impl Cache {
         }
         let meta = serde_json::json!({
             "url": redact_url(url),
+            "key2": second_key(url),
             "etag": etag,
             "len": body.len() as u64,
             "total": total,
@@ -265,6 +290,7 @@ fn secure_sidecar(dir: &Path, path: &Path) -> io::Result<()> {
         return make_private(path, 0o600);
     }
     meta["url"] = shown.into();
+    meta["key2"] = second_key(&url).into();
     let new = dir.join(format!("{}.json", key(&url)));
     let body = path.with_extension("bin");
     if new != path && body.exists() {
@@ -413,6 +439,18 @@ mod tests {
         let forged = serde_json::json!({"url": "https://other/b.gguf", "etag": "x", "len": 4});
         std::fs::write(meta, forged.to_string()).expect("write");
         assert!(cache.load(url).is_none(), "a collision must read as a miss");
+    }
+
+    #[test]
+    fn two_queries_of_one_key_do_not_share_an_entry() {
+        let d = tempfile::tempdir().expect("temp dir");
+        let cache = Cache::at(d.path());
+        let a = "https://h.invalid/m.gguf?file=ASX1UAT6hrP";
+        let b = "https://h.invalid/m.gguf?file=R9UnZ2l3MjE";
+        assert_eq!(key(a), key(b), "a real collision of the key");
+        cache.store(a, b"body", Some(4), Some("\"e1\""));
+        assert!(cache.load(b).is_none(), "the header of another file");
+        assert!(cache.load(a).is_some());
     }
 
     #[test]
