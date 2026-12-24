@@ -208,8 +208,9 @@ fn generates(path: &Path) -> bool {
 /// Ollama's model store: `OLLAMA_MODELS`, the user's `~/.ollama/models`, or the system
 /// service's `/usr/share/ollama/.ollama/models` that Linux packages install.
 fn ollama_models_dir(home: &Path, unread: &mut Found) -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("OLLAMA_MODELS").map(PathBuf::from) {
-        return Some(dir);
+    // An empty variable is an unset one, to Ollama too.
+    if let Some(dir) = std::env::var_os("OLLAMA_MODELS").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
     }
     [
         home.join(".ollama/models"),

@@ -412,6 +412,32 @@ fn a_file_that_cannot_be_read_makes_the_list_partial() {
     assert_eq!(ran.code, Some(3), "{ran:?}");
 }
 
+#[test]
+fn an_empty_ollama_models_is_an_unset_one() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join(".ollama/models");
+    let manifests = store.join("manifests/registry.ollama.ai/library/m");
+    std::fs::create_dir_all(&manifests).unwrap();
+    std::fs::create_dir_all(store.join("blobs")).unwrap();
+    std::fs::write(store.join("blobs/sha256-ab"), gguf(None)).unwrap();
+    let manifest = json!({"layers": [
+        {"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:ab", "size": 1}
+    ]});
+    std::fs::write(manifests.join("latest"), manifest.to_string()).unwrap();
+    for set in [None, Some("")] {
+        let mut cmd = sift(home.path());
+        if let Some(value) = set {
+            cmd.env("OLLAMA_MODELS", value);
+        }
+        let listed = run(cmd.args(["ls", "--json"])).json();
+        assert_eq!(
+            listed["models"].as_array().unwrap().len(),
+            1,
+            "{set:?}: {listed}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_read_makes_the_list_partial() {
