@@ -1455,6 +1455,7 @@ fn cmd_plan(src: &Source, hit_rate: f64, json: bool) -> Result<()> {
                     "always_active": trunk_bytes,
                     "total": traffic.total(),
                 },
+                "dropped_tensors": model_shape.dropped_tensors,
                 "measured_memory_gb_per_sec": mem.gb_per_sec,
                 "ceilings_tokens_per_sec": {
                     "resident": traffic.tokens_per_sec(mem.gb_per_sec * 1e9, hit_rate),
@@ -1495,6 +1496,13 @@ fn cmd_plan(src: &Source, hit_rate: f64, json: bool) -> Result<()> {
         ),
     }
     println!("  total cold       {:.3} GB", traffic.total() as f64 / 1e9);
+    if model_shape.dropped_tensors > 0 {
+        println!(
+            "  unsized tensors  {} of a dtype this build does not know — left out of the\n\
+             {:>19}traffic above, so the ceilings below are too high",
+            model_shape.dropped_tensors, ""
+        );
+    }
     if let Some(shape) = moe.as_ref().filter(|m| m.experts_per_token_assumed) {
         println!(
             "\n  top-k is not stated in this model's metadata, so {} experts per token is\n  \

@@ -354,6 +354,21 @@ fn a_local_index_says_which_files_make_the_model() {
 }
 
 #[test]
+fn plan_says_which_weights_its_traffic_leaves_out() {
+    // The type of one tensor, after its name, its rank and its two dimensions.
+    let mut unknown = gguf(None);
+    let name = b"blk.1.ffn_up.weight";
+    let at = unknown.windows(name.len()).position(|w| w == name).unwrap();
+    unknown[at + name.len() + 4 + 16] = 99;
+    let (home, dir) = library(&[("m.gguf", unknown)]);
+    let file = dir.join("m.gguf");
+    let ran = run(sift(home.path()).args(["plan", "--json"]).arg(&file));
+    assert_eq!(ran.json()["dropped_tensors"], 1, "{ran:?}");
+    let ran = run(sift(home.path()).arg("plan").arg(&file));
+    assert!(ran.stdout.contains("unsized tensors  1"), "{ran:?}");
+}
+
+#[test]
 fn a_file_without_the_weights_it_declares_is_not_a_model() {
     let mut cut = gguf(None);
     cut.truncate(cut.len() - 1);
