@@ -299,7 +299,7 @@ pub fn facts_from_config(config: &serde_json::Value) -> ArchFacts {
     // Multi-head latent attention (DeepSeek V2/V3, Kimi K2) caches one latent of
     // `kv_lora_rank + qk_rope_head_dim` per token per layer, whatever the head count.
     let mla_latent = match (u("kv_lora_rank"), u("qk_rope_head_dim")) {
-        (Some(rank), Some(rope)) => Some(rank + rope),
+        (Some(rank), Some(rope)) => Some(rank.saturating_add(rope)),
         _ => None,
     };
 
@@ -696,6 +696,14 @@ mod tests {
         let bytes = kv.bytes_at(32_768, 2);
         assert_eq!(bytes, 61 * (512 + 64) * 32_768 * 2);
         assert!((bytes as f64 / 1e9 - 2.30).abs() < 0.01, "{bytes}");
+    }
+
+    #[test]
+    fn a_latent_width_past_64_bits_is_not_a_narrow_one() {
+        let kv = kv_of(serde_json::json!({
+            "num_hidden_layers": 2, "kv_lora_rank": u64::MAX, "qk_rope_head_dim": 64,
+        }));
+        assert_eq!(kv.bytes_at(4096, 2), u64::MAX);
     }
 
     #[test]

@@ -191,7 +191,7 @@ pub struct TokenTraffic {
 impl TokenTraffic {
     /// Total bytes read per token with a cold cache.
     pub fn total(&self) -> u64 {
-        self.expert_bytes + self.trunk_bytes
+        self.expert_bytes.saturating_add(self.trunk_bytes)
     }
 
     /// Tokens per second achievable at a given bandwidth, given a cache hit rate.

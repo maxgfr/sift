@@ -334,7 +334,7 @@ fn gguf_facts(g: &Gguf) -> ArchFacts {
     // lack it, and llama.cpp then caches them per head like any other model.
     let mla_latent = g
         .arch_u64("attention.key_length_mla")
-        .and_then(|_| Some(key_length? * head_count_kv.unwrap_or(1)));
+        .and_then(|_| Some(key_length?.saturating_mul(head_count_kv.unwrap_or(1))));
 
     let sliding_window = g
         .arch_u64("attention.sliding_window")
@@ -1323,6 +1323,28 @@ mod tests {
         ];
         let (traffic, _) = token_traffic(&shape_of(t, ArchFacts::default()));
         assert_eq!(traffic.total(), 12);
+    }
+
+    #[test]
+    fn numbers_of_a_header_that_pass_64_bits_do_not_wrap() {
+        let mut g = gguf_with("deepseek2", &[("block_count", 1), ("embedding_length", 8)]);
+        for (key, value) in [
+            ("deepseek2.attention.key_length", 1 << 63),
+            ("deepseek2.attention.key_length_mla", 1),
+            ("deepseek2.attention.head_count_kv", 2),
+            ("split.no", u64::MAX),
+            ("split.count", 2),
+        ] {
+            g.metadata.insert(key.into(), Value::U64(value));
+        }
+        let kv = infer_kv_shape(&g.shape()).unwrap();
+        assert_eq!(kv.bytes_at(4096, KV_F16_BYTES), u64::MAX);
+        assert_eq!(g.split(), None);
+        let traffic = TokenTraffic {
+            expert_bytes: u64::MAX,
+            trunk_bytes: 1,
+        };
+        assert_eq!(traffic.total(), u64::MAX);
     }
 
     #[test]

@@ -464,7 +464,7 @@ impl Gguf {
     pub fn split(&self) -> Option<(u64, u64)> {
         let count = self.metadata.get("split.count").and_then(Value::as_u64)?;
         let no = self.metadata.get("split.no").and_then(Value::as_u64)?;
-        (count > 1 && no < count).then_some((no + 1, count))
+        (count > 1 && no < count).then(|| (no + 1, count))
     }
 
     /// Why a file of `file_len` bytes cannot hold what this header declares, if it cannot.
