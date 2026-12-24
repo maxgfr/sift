@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sift_core::doctor::{self, AccelMemory, MachineFacts};
 use sift_core::model;
+use std::io::Write;
 use std::path::PathBuf;
 
 mod bench;
@@ -284,8 +285,8 @@ impl Command {
 
 /// End quietly when the reader of a pipe is gone, as in `sift ls | head`.
 ///
-/// `println!` panics on a closed stdout, which this binary would turn into an abort: a
-/// crash report for having printed enough. 141 is what a shell shows for `SIGPIPE`.
+/// `println!` and `eprintln!` panic on a closed pipe, which this binary would turn into an
+/// abort: a crash report for having printed enough. 141 is what a shell shows for `SIGPIPE`.
 fn exit_quietly_on_a_closed_pipe() {
     let closed: &[&str] = if cfg!(windows) {
         &["(os error 109)", "(os error 232)"]
@@ -295,14 +296,14 @@ fn exit_quietly_on_a_closed_pipe() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let message = info.payload().downcast_ref::<String>();
-        let Some(message) = message.filter(|m| m.starts_with("failed printing to stdout")) else {
+        let Some(message) = message.filter(|m| m.starts_with("failed printing to std")) else {
             return default(info);
         };
         if closed.iter().any(|code| message.contains(code)) {
             std::process::exit(141);
         }
         // A full disk, say: the output is cut short, and only this tells.
-        eprintln!("error: {message}");
+        let _ = writeln!(std::io::stderr(), "error: {message}");
         std::process::exit(1);
     }));
 }

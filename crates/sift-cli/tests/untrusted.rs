@@ -623,6 +623,23 @@ fn with_json_every_error_is_json() {
     );
 }
 
+/// `sift … 2>&1 | head`, where the reader is gone before the last line.
+#[cfg(unix)]
+#[test]
+fn a_closed_stderr_does_not_abort() {
+    let home = tempfile::tempdir().unwrap();
+    // The reader is gone by the time the command starts.
+    let mut child = Command::new("sh")
+        .args(["-c", "sleep 1; exec \"$0\" inspect /nope/m.gguf"])
+        .arg(env!("CARGO_BIN_EXE_sift"))
+        .env("HOME", home.path())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(141));
+}
+
 /// HuggingFace, played by a server on this machine.
 ///
 /// A `curl` found first in `PATH` sends what is meant for the hub to that server, writes
