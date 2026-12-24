@@ -26,11 +26,12 @@ use super::{kv, ArchFacts, LayerKind, ModelShape, TensorEntry};
 
 /// Ceiling on the JSON header we will read.
 ///
-/// Headers are a few hundred kilobytes; a 141 KB one is typical for a 7B model. A length
+/// The limit of the format itself: its own library refuses a longer one, so no engine loads
+/// it. Headers are a few hundred kilobytes; a 141 KB one is typical for a 7B model. A length
 /// prefix far above this means the file is not safetensors, or the first eight bytes were
 /// read from the wrong offset — either way, failing loudly beats allocating gigabytes on
 /// the strength of a number we do not trust.
-const MAX_HEADER_BYTES: u64 = 256 << 20;
+const MAX_HEADER_BYTES: u64 = 100_000_000;
 
 /// Errors from reading a safetensors header.
 #[derive(Debug, thiserror::Error)]
@@ -564,6 +565,15 @@ mod tests {
         v.extend_from_slice(b"{}");
         let err = Safetensors::parse(&mut Cursor::new(v)).expect_err("must reject");
         assert!(matches!(err, SafetensorsError::ImplausibleHeader(_)));
+    }
+
+    #[test]
+    fn a_header_past_the_limit_of_the_format_is_refused() {
+        let mut file = Cursor::new(100_000_001u64.to_le_bytes().to_vec());
+        assert!(matches!(
+            Safetensors::parse(&mut file),
+            Err(SafetensorsError::ImplausibleHeader(100_000_001))
+        ));
     }
 
     #[test]
