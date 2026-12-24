@@ -689,6 +689,11 @@ fn download_glob(base_path: &str, parts: &[String]) -> Option<String> {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
+    // `model.*.safetensors` does not match `model.safetensors`.
+    let matched = |p: &String| p.len() >= common + ext.len() && p.ends_with(&ext);
+    if !parts.iter().all(matched) {
+        return file_args(parts);
+    }
     include_arg(prefix, &ext)
 }
 
@@ -1751,6 +1756,16 @@ mod sweep_tests {
         assert_eq!(
             glob(&["-a.safetensors", "b.safetensors"]).as_deref(),
             Some("-- -a.safetensors b.safetensors")
+        );
+    }
+
+    #[test]
+    fn a_download_pattern_takes_every_part() {
+        // `model.*.safetensors` does not match the first.
+        let parts = ["model.safetensors", "model.extra.safetensors"].map(String::from);
+        assert_eq!(
+            download_glob("weights.safetensors", &parts).as_deref(),
+            Some("model.safetensors model.extra.safetensors")
         );
     }
 
