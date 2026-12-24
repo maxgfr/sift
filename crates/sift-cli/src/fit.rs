@@ -320,9 +320,8 @@ pub fn list(target: Target) -> Result<Listed> {
     // One file of a model that an index describes is asked for with the rest of it, so the
     // files are grouped before they are narrowed.
     if let Some(only) = target.only {
-        let base = hub::shard_position(only).map_or(only.to_string(), |(b, _, _)| b);
         whole.retain(|f| f.path == only);
-        sets.retain(|s| s.base.path == base || s.parts.iter().any(|p| p.path == only));
+        sets.retain(|s| s.base.path == only || s.parts.iter().any(|p| p.path == only));
         if whole.is_empty() && sets.is_empty() {
             anyhow::bail!("`{}` is not a weight file in `{repo}`", shown(only));
         }

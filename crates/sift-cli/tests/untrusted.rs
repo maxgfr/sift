@@ -828,6 +828,22 @@ printf '%s\n' "$config" | sed "s#https://huggingface\.co#$STUB_HUB#" | curl "$@"
     }
 
     #[test]
+    fn a_part_that_is_not_there_is_not_another_model() {
+        let hub = Hub::new(
+            &[],
+            &[
+                ("M-00001-of-00002.gguf", gguf(Some((0, 2)))),
+                ("M-00002-of-00002.gguf", gguf(Some((1, 2)))),
+            ],
+        );
+        let url = |name: &str| format!("https://huggingface.co/org/test/blob/main/{name}");
+        let ran = hub.sift("", &["fit", "--json", &url("M-00003-of-00003.gguf")]);
+        assert_eq!(ran.code, Some(1), "{ran:?}");
+        let ran = hub.sift("", &["fit", "--json", &url("M-00002-of-00002.gguf")]);
+        assert_eq!(ran.json()["candidates"][0]["shard_count"], 2, "{ran:?}");
+    }
+
+    #[test]
     fn a_sweep_that_lost_a_model_says_so() {
         let hub = Hub::new(
             &[],
