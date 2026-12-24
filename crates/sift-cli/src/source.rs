@@ -225,10 +225,13 @@ pub fn read_local(paths: &[PathBuf]) -> Result<Loaded> {
             .zip(&lengths)
             .map(|(s, &n)| s.defect(n))
             .collect();
-        let config = local_config(first);
+        let (config, unread) = match local_config(first.parent().unwrap_or(Path::new(""))) {
+            Ok(config) => (config, None),
+            Err(why) => (None, Some(why)),
+        };
         let shape = sift_core::model::safetensors::model_shape(parts, config.as_ref());
         return Ok(Loaded {
-            problem: problem_of(ends, &[], &shape),
+            problem: problem_of(ends, &[], &shape).or(unread),
             shape,
             fetched: None,
             format: sift_core::engine::format_of(&first.to_string_lossy(), config.as_ref()),
@@ -264,13 +267,20 @@ pub fn read_local(paths: &[PathBuf]) -> Result<Loaded> {
 pub const NO_SIZE: &str = "the server does not say how long the file is, so nothing shows \
                            that it is whole";
 
-/// The `config.json` beside a local safetensors file, if there is one.
+/// The `config.json` of a directory of safetensors files, if there is one, or why the one
+/// that is there could not be read.
 ///
 /// Every MLX and HuggingFace download keeps it there. Without it a 1-bit MLX model reads
 /// as 23.8 bits per weight and its KV cache goes unsized.
-pub fn local_config(file: &Path) -> Option<serde_json::Value> {
-    let text = std::fs::read(file.parent()?.join("config.json")).ok()?;
-    serde_json::from_slice(&text).ok()
+pub fn local_config(dir: &Path) -> Result<Option<serde_json::Value>, String> {
+    let unread = |e: &dyn std::fmt::Display| format!("its config.json could not be read: {e}");
+    match std::fs::read(dir.join("config.json")) {
+        Ok(text) => serde_json::from_slice(&text)
+            .map(Some)
+            .map_err(|e| unread(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unread(&e)),
+    }
 }
 
 /// Bytes that crossed the network to read a remote model's shape.

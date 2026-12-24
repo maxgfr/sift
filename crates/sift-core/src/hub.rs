@@ -531,8 +531,9 @@ fn failed_status(stderr: &str) -> Option<u16> {
 /// Fetch a repo's `config.json`, which safetensors needs and GGUF does not.
 ///
 /// Absence is not an error: plenty of repos omit it, and the honest consequence is that
-/// the KV cache goes uncounted and the caller says so. A request that failed is one, since
-/// the config that is there would have changed the answer. Returns the parsed document and
+/// the KV cache goes uncounted and the caller says so. A request that failed is one, and so
+/// is a document that is not JSON, since the config that is there would have changed the
+/// answer. Returns the parsed document and
 /// how many bytes crossed the network to get it, so callers that report their traffic can
 /// count it.
 pub fn fetch_config(
@@ -540,9 +541,13 @@ pub fn fetch_config(
     revision: &str,
 ) -> Result<Option<(serde_json::Value, u64)>, HubError> {
     match fetch_small(repo, revision, "config.json") {
-        Ok(body) => Ok(serde_json::from_slice(&body)
-            .ok()
-            .map(|config| (config, body.len() as u64))),
+        Ok(body) => match serde_json::from_slice(&body) {
+            Ok(config) => Ok(Some((config, body.len() as u64))),
+            Err(e) => Err(HubError::Parse {
+                repo: repo.to_string(),
+                detail: format!("config.json: {e}"),
+            }),
+        },
         Err(HubError::Missing(_)) => Ok(None),
         Err(e) => Err(e),
     }

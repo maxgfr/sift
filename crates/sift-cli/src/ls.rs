@@ -195,7 +195,11 @@ fn generates(path: &Path) -> bool {
     if path.extension().is_some_and(|e| e == "gguf") {
         return true;
     }
-    crate::source::local_config(path).is_some_and(|config| {
+    // One that could not be read is reported by [`collect_weights`].
+    let config = path
+        .parent()
+        .and_then(|dir| crate::source::local_config(dir).ok()?);
+    config.is_some_and(|config| {
         config["architectures"].as_array().is_some_and(|names| {
             names
                 .iter()
@@ -255,6 +259,10 @@ fn collect_weights(root: &Path, source: &'static str, unread: &mut Found) -> Vec
         .collect();
     let mut doubts: BTreeMap<PathBuf, String> = BTreeMap::new();
     for dir in dirs {
+        if let Err(why) = crate::source::local_config(&dir) {
+            unread.unread.push((dir.clone(), why.clone()));
+            doubts.insert(dir.clone(), why);
+        }
         for index in crate::source::local_indexes(&dir) {
             let index = match index {
                 Ok(index) => index,

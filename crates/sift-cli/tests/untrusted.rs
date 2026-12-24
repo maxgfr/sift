@@ -291,6 +291,42 @@ fn a_whole_model_is_still_recommended() {
 }
 
 #[test]
+fn a_config_that_cannot_be_read_is_said() {
+    let (home, dir) = library(&[
+        ("s.safetensors", safetensors(&TENSORS)),
+        ("config.json", b"{\"num_hidden_layers\": 1,".to_vec()),
+    ]);
+    let file = dir.join("s.safetensors");
+    let says = "config.json could not be read";
+    assert_refused(home.path(), &file, says);
+    let ran = run(sift(home.path()).args(["inspect", "--json"]).arg(&file));
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert!(ran.json()["problem"].as_str().unwrap().contains(says));
+
+    let listed = run(sift(home.path()).args(["ls", "--json"])).json();
+    assert_eq!(listed["complete"], false, "{listed}");
+    let error = listed["models"][0]["error"].as_str().unwrap();
+    assert!(error.contains(says), "{listed}");
+
+    // In the HuggingFace cache it leaves open whether this is a language model at all.
+    let cache = home.path().join("hub");
+    let snapshot = cache.join("models--org--m/snapshots/aaa");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    for name in ["s.safetensors", "config.json"] {
+        std::fs::rename(dir.join(name), snapshot.join(name)).unwrap();
+    }
+    let mut ls = sift(home.path());
+    let listed = run(ls.args(["ls", "--json"]).env("HF_HUB_CACHE", &cache)).json();
+    assert_eq!(listed["complete"], false, "{listed}");
+
+    // A missing one is no error.
+    std::fs::remove_file(snapshot.join("config.json")).unwrap();
+    let file = snapshot.join("s.safetensors");
+    let ran = run(sift(home.path()).arg("route").arg(&file));
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+}
+
+#[test]
 fn a_renamed_shard_is_known_by_its_header() {
     let (home, dir) = library(&[("renamed.gguf", gguf(Some((0, 2))))]);
     let file = dir.join("renamed.gguf");
@@ -835,6 +871,23 @@ printf '%s\n' "$config" | sed "s#https://huggingface\.co#$STUB_HUB#" | curl "$@"
         let url = "https://huggingface.co/org/test/blob/main/first.safetensors";
         let ran = hub.sift("", &["inspect", "--json", url]);
         assert_eq!(ran.json()["tensor_count"], 2, "{ran:?}");
+    }
+
+    #[test]
+    fn a_config_that_is_not_json_leaves_no_recommendation() {
+        let hub = Hub::new(
+            &[],
+            &[
+                ("model.safetensors", safetensors(&TENSORS)),
+                ("config.json", b"{\"num_hidden_layers\": 1,".to_vec()),
+            ],
+        );
+        for command in ["fit", "route", "plan"] {
+            let ran = hub.sift("", &[command, "--json", "org/test"]);
+            assert_eq!(ran.code, Some(1), "{command}: {ran:?}");
+            let error = ran.json()["error"].as_str().unwrap().to_string();
+            assert!(error.contains("config.json"), "{ran:?}");
+        }
     }
 
     #[test]
