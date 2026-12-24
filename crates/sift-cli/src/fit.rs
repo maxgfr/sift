@@ -723,7 +723,12 @@ fn include_arg(prefix: &str, ext: &str) -> Option<String> {
 /// shipped under any other name, by what their own headers say they are: a multimodal
 /// projector (`clip`), a speculative-decoding head (EAGLE, DFlash, Medusa) that only runs
 /// beside the model it was trained for, or a few layers of a model split off into a file.
+/// An encoder in a safetensors file of its own states no architecture; its tensors do.
 pub fn not_a_model(shape: &model::ModelShape) -> Option<&'static str> {
+    let mut names = shape.tensors().iter().map(|t| &t.name).peekable();
+    if names.peek().is_some() && names.all(|n| model::is_off_decoder(n)) {
+        return Some("an encoder or a prediction head on its own, with no text decoder");
+    }
     match shape.architecture()? {
         "clip" => Some("a vision or audio projector, not a model"),
         "eagle" | "eagle3" | "dflash" | "medusa" => {
@@ -1610,6 +1615,30 @@ mod sweep_tests {
             1,
         );
         assert!(not_a_model(&llm).is_none());
+    }
+
+    #[test]
+    fn a_file_of_encoder_weights_alone_is_not_a_model() {
+        // `vision.safetensors` beside a language model: nothing in it is read per token,
+        // so it ranked as infinitely fast and was the file recommended.
+        let shape = |names: &[&str]| {
+            let tensors = names
+                .iter()
+                .map(|name| model::TensorEntry {
+                    name: name.to_string(),
+                    dims: vec![1],
+                    n_elems: 1,
+                    size_bytes: 2,
+                })
+                .collect();
+            model::ModelShape::new(model::ArchFacts::default(), tensors, 1)
+        };
+        assert!(not_a_model(&shape(&["vision_tower.a.weight", "visual.b.weight"])).is_some());
+        assert!(not_a_model(&shape(&[
+            "vision_tower.a.weight",
+            "model.layers.0.x.weight"
+        ]))
+        .is_none());
     }
 
     #[test]
