@@ -686,6 +686,24 @@ fn inspect_says_that_a_file_is_one_part_by_its_name() {
     assert!(problem.contains("part 1 of 2"), "{ran:?}");
 }
 
+#[test]
+fn an_index_with_every_file_wins_over_one_that_misses_some() {
+    let old = json!({"weight_map": {
+        TENSORS[0]: "first.safetensors", TENSORS[1]: "second.safetensors", "x": "gone.safetensors"
+    }});
+    let (home, _) = library(&[
+        ("first.safetensors", safetensors(&TENSORS[..1])),
+        ("second.safetensors", safetensors(&TENSORS[1..])),
+        ("a.safetensors.index.json", old.to_string().into_bytes()),
+        ("b.safetensors.index.json", index()),
+        ("config.json", config()),
+    ]);
+    let listed = run(sift(home.path()).args(["ls", "--json"])).json();
+    let models = listed["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "{listed}");
+    assert_eq!(models[0]["regime"], "fits", "{listed}");
+}
+
 /// HuggingFace, played by a server on this machine.
 ///
 /// A `curl` found first in `PATH` sends what is meant for the hub to that server, writes

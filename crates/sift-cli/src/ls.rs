@@ -263,7 +263,10 @@ fn collect_weights(root: &Path, source: &'static str, unread: &mut Found) -> Vec
             unread.unread.push((dir.clone(), why.clone()));
             doubts.insert(dir.clone(), why);
         }
-        for index in crate::source::local_indexes(&dir) {
+        let mut indexes = crate::source::local_indexes(&dir);
+        // One left over from another conversion must not take the files of a whole model.
+        indexes.sort_by_key(|i| i.as_ref().is_ok_and(|i| i.incomplete.is_some()));
+        for index in indexes {
             let index = match index {
                 Ok(index) => index,
                 Err(why) => {
