@@ -844,6 +844,20 @@ printf '%s\n' "$config" | sed "s#https://huggingface\.co#$STUB_HUB#" | curl "$@"
     }
 
     #[test]
+    fn every_file_of_the_quantization_asked_for_is_compared() {
+        let hub = Hub::new(
+            &[],
+            &[
+                ("Q4_K_M.gguf", gguf(None)),
+                ("Other-Q4_K_M.gguf", gguf(None)),
+            ],
+        );
+        let ran = hub.sift("", &["fit", "--json", "org/test:Q4_K_M"]);
+        let answer = ran.json();
+        assert_eq!(answer["candidates"].as_array().unwrap().len(), 2, "{ran:?}");
+    }
+
+    #[test]
     fn a_sweep_that_lost_a_model_says_so() {
         let hub = Hub::new(
             &[],

@@ -782,7 +782,16 @@ pub fn narrow(cands: Vec<Candidate>, quant: &str) -> Result<Vec<Candidate>> {
     if cands.is_empty() {
         anyhow::bail!("no readable weight files in this repo to match `{quant}` against");
     }
-    let labels: Vec<&str> = cands.iter().map(|c| c.label.as_str()).collect();
+    // By the name of the quantization, as the sweep was narrowed: a label that two files
+    // share has become the path of each.
+    let quants: Vec<String> = cands
+        .iter()
+        .map(|c| {
+            let (path, size) = (c.path.clone(), None);
+            hub::RepoFile { path, size }.quant_label()
+        })
+        .collect();
+    let labels: Vec<&str> = quants.iter().map(String::as_str).collect();
     let keep = matching(&labels, quant)?;
     Ok(cands
         .into_iter()
