@@ -604,7 +604,8 @@ pub fn infer_moe_shape(g: &ModelShape) -> Option<MoeShape> {
 
     let mut layers: BTreeMap<u64, Layer> = BTreeMap::new();
     let mut total_expert_bytes = 0u64;
-    for t in g.tensors() {
+    // The experts of a prediction head are not the decoder's: see [`is_off_decoder`].
+    for t in g.tensors().iter().filter(|t| !is_off_decoder(&t.name)) {
         let Some((layer, which)) = classify_expert_tensor(&t.name, &t.dims) else {
             continue;
         };
@@ -1338,6 +1339,26 @@ mod tests {
         let (traffic, moe) = token_traffic(&shape_of(t, facts));
         assert!(moe.is_some());
         assert_eq!((traffic.expert_bytes, traffic.trunk_bytes), (100, 50));
+    }
+
+    #[test]
+    fn the_experts_of_a_prediction_head_are_not_read_for_a_token() {
+        // Qwen3-Next: its head has a layer of experts of its own. Counted with the others,
+        // they were read for every token and taken off the rest of the model as well.
+        let t = vec![
+            entry("model.layers.0.mlp.experts.0.up_proj.weight", &[8, 8], 300),
+            entry("model.layers.0.mlp.experts.1.up_proj.weight", &[8, 8], 300),
+            entry("mtp.layers.0.mlp.experts.0.up_proj.weight", &[8, 8], 300),
+            entry("mtp.layers.0.mlp.experts.1.up_proj.weight", &[8, 8], 300),
+            entry("lm_head.weight", &[8, 8], 1000),
+        ];
+        let facts = ArchFacts {
+            expert_used_count: Some(1),
+            ..Default::default()
+        };
+        let (traffic, moe) = token_traffic(&shape_of(t, facts));
+        assert_eq!(moe.unwrap().total_expert_bytes, 600);
+        assert_eq!((traffic.expert_bytes, traffic.trunk_bytes), (300, 1000));
     }
 
     /// A GGUF header holding only `general.architecture` and the given u32 keys.
