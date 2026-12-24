@@ -258,6 +258,8 @@ fn collect_weights(root: &Path, source: &'static str, unread: &mut Found) -> Vec
             let index = match index {
                 Ok(index) => index,
                 Err(why) => {
+                    // Not known to be incomplete: nobody could tell.
+                    unread.unread.push((dir.clone(), why.clone()));
                     doubts.insert(dir.clone(), why);
                     continue;
                 }

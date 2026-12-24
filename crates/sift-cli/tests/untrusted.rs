@@ -351,6 +351,17 @@ fn a_local_index_says_which_files_make_the_model() {
     // An index that cannot be read leaves the question open, and open is not whole.
     std::fs::write(dir.join("model.safetensors.index.json"), "{\"weight_map\":").unwrap();
     assert_refused(home.path(), &first, "could not be read");
+    let ran = run(sift(home.path()).args(["ls", "--json"]));
+    let listed = ran.json();
+    assert_eq!(listed["complete"], false, "{listed}");
+    assert!(
+        listed["unread"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("models"),
+        "{listed}"
+    );
+    assert_eq!(ran.code, Some(3), "{ran:?}");
 }
 
 #[test]
